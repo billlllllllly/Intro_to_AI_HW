@@ -1012,7 +1012,7 @@ def train_system(data, split, run_dir, device):
     })
 
 
-def score_system(raw, normalized, run_dir, device):
+def score_system(raw, normalized, run_dir, device, *, pair_heads=None):
     check_run(run_dir)
     system = read_json(run_dir / "system.json")
     tokenizer = load_tokenizer(run_dir / "tokenizer")
@@ -1024,9 +1024,14 @@ def score_system(raw, normalized, run_dir, device):
     alternate_inputs = [alternates[index] for index in eligible]
     probabilities = {stage: [] for stage in STAGES}
     member_adjustments = []
+    pair_predictions = []
     for number, tables in enumerate(system["format_tables"], start=1):
         model = load_member(member_dir(run_dir, number), device)
-        original, corrected, _ = member_outputs(model, tokenizer, normalized.tolist(), device)
+        head = pair_heads[number - 1] if pair_heads is not None else None
+        original, corrected, features = member_outputs(model, tokenizer, normalized.tolist(), device,
+                                                      include_features=head is not None)
+        if head is not None:
+            conditional = binary_neutral_probability(features, head)
         adjustments = format_adjustments(format_features(raw.tolist(), tables), system["format_coefficients"])
         if not np.isfinite(adjustments).all():
             raise ValueError("Format adjustments contain non-finite values.")
@@ -1034,17 +1039,213 @@ def score_system(raw, normalized, run_dir, device):
         formatted = softmax(corrected + adjustments, axis=1)
         combined = formatted.copy()
         if eligible.size:
-            _, alternate, _ = member_outputs(model, tokenizer, alternate_inputs, device)
+            _, alternate, alt_features = member_outputs(model, tokenizer, alternate_inputs, device,
+                                                       include_features=head is not None)
+            if head is not None:
+                conditional[eligible] = (conditional[eligible] + binary_neutral_probability(alt_features, head)) / 2
             combined[eligible] = (formatted[eligible] + softmax(alternate + adjustments[eligible], axis=1)) / 2
+        if head is not None:
+            pair_predictions.append(conditional)
         probabilities["plain"].append(softmax(original, axis=1))
         probabilities["corrected_heads"].append(softmax(corrected, axis=1))
         probabilities["format_adjustment"].append(formatted)
         probabilities["two_readings"].append(combined)
         del model
     probabilities = {stage: np.mean(values, axis=0) for stage, values in probabilities.items()}
+    if pair_heads is not None:
+        if len(pair_predictions) != len(MEMBER_CONFIGS):
+            raise ValueError("Expected one pair classifier for each of the three encoders.")
+        probabilities["conditional_neutral"] = np.mean(pair_predictions, axis=0)
     if any(not np.isfinite(values).all() for values in probabilities.values()):
         raise ValueError("The model returned non-finite prediction probabilities.")
     return probabilities, eligible, alternates, np.stack(member_adjustments, axis=1)
+
+
+def fit_binary_head(features, labels):
+    """Fit a regularized neutral-vs-negative classifier on frozen fitting features."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+
+    labels = np.asarray(labels)
+    features = np.asarray(features)
+    if labels.ndim != 1 or features.ndim != 2 or len(labels) != len(features):
+        raise ValueError("Expected one feature vector and one sentiment label per fitting example.")
+    if not np.isin(labels, (0, 1, 2)).all():
+        raise ValueError("Expected integer labels in negative, neutral, positive order.")
+    pair = labels != 2
+    targets = labels[pair]
+    if len(np.unique(targets)) != 2:
+        raise ValueError("The binary head needs both negative and neutral fitting examples.")
+
+    # Boolean indexing creates a private array. The scaler may safely standardize it in place.
+    fitting = np.asarray(features[pair], dtype=np.float64)
+    scaler = StandardScaler(copy=False)
+    standardized = scaler.fit_transform(fitting)
+    classifier = LogisticRegression(C=0.01, solver="lbfgs", max_iter=500)
+    classifier.fit(standardized, targets)
+    # Fold centering and scaling into a single linear head on the original BERT features.
+    weight = classifier.coef_[0] / scaler.scale_
+    bias = classifier.intercept_[0] - weight @ scaler.mean_
+    return {"weight": weight, "bias": float(bias)}
+
+
+def binary_neutral_probability(features, head):
+    """Return P(neutral | negative or neutral) for each feature vector."""
+    from scipy.special import expit
+
+    return expit(np.asarray(features) @ head["weight"] + head["bias"])
+
+
+def blend_negative_neutral(probabilities, neutral_probability, weight):
+    """Mix conditional probabilities only when negative and neutral are the top two."""
+    probabilities = np.asarray(probabilities)
+    neutral_probability = np.asarray(neutral_probability)
+    if probabilities.ndim != 2 or probabilities.shape[1] != 3:
+        raise ValueError("Expected negative, neutral and positive probabilities for each row.")
+    if neutral_probability.shape != (len(probabilities),):
+        raise ValueError("Expected one conditional neutral probability per row.")
+    if not 0 <= weight <= 1 or not np.all((neutral_probability >= 0) & (neutral_probability <= 1)):
+        raise ValueError("Blend weight and conditional probabilities must lie in [0, 1].")
+
+    result = probabilities.copy()
+    if weight == 0:
+        return result
+    negative, neutral, positive = probabilities.T
+    eligible = positive < np.minimum(negative, neutral)
+    pair_mass = negative[eligible] + neutral[eligible]
+    new_neutral = (1 - weight) * neutral[eligible] + weight * pair_mass * neutral_probability[eligible]
+    result[eligible, 1] = new_neutral
+    result[eligible, 0] = pair_mass - new_neutral
+    return result
+
+
+PAIR_BLEND_WEIGHT = 0.25
+
+
+def pair_run_manifest(data, run_dir):
+    manifest = read_json(run_dir / "splits.json")
+    if manifest["dataset_sha256"] != data.digest or manifest["labels"] != list(LABELS):
+        raise ValueError(f"The course dataset or label order differs from {run_dir}'s split manifest.")
+    return manifest
+
+
+def pair_rows(ids, index_by_id):
+    if not ids or len(ids) != len(set(ids)):
+        raise ValueError("Expected a nonempty split with unique tweet IDs.")
+    try:
+        return np.array([index_by_id[key] for key in ids], dtype=np.int64)
+    except KeyError as error:
+        raise ValueError(f"Unknown tweet ID in the split manifest: {error}") from error
+
+
+def pair_run_identity(run_dir):
+    return {name: hashlib.sha256((run_dir / name).read_bytes()).hexdigest()
+            for name in ("system.json", "splits.json")}
+
+
+def fit_pair_system(data, run_dir, device):
+    check_run(run_dir)
+    manifest = pair_run_manifest(data, run_dir)
+    index_by_id = {key: i for i, key in enumerate(data.ids)}
+    outer_groups = set(data.normalized[pair_rows(manifest["test_ids"], index_by_id)])
+    if len(manifest["members"]) != len(MEMBER_CONFIGS):
+        raise ValueError("Expected a saved split for each of the three BERT members.")
+    tokenizer = load_tokenizer(run_dir / "tokenizer")
+    heads = []
+    for number, member in enumerate(manifest["members"], 1):
+        fit = pair_rows(member["fitting_ids"], index_by_id)
+        stop = pair_rows(member["stopping_ids"], index_by_id)
+        fit_groups = set(data.normalized[fit])
+        stop_groups = set(data.normalized[stop])
+        if fit_groups & stop_groups or outer_groups.intersection(fit_groups | stop_groups):
+            raise ValueError(f"Overlapping fit, stopping, or outer groups for member {number}.")
+        fit = fit[data.labels[fit] != LABEL_IDS["positive"]]
+        print(f"Fitting negative–neutral head {number}/3 on {len(fit)} frozen representations.", flush=True)
+        model = load_member(member_dir(run_dir, number), device)
+        _, _, features = member_outputs(model, tokenizer, data.normalized[fit].tolist(), device, include_features=True)
+        head = fit_binary_head(features, data.labels[fit])
+        heads.append({"weight": head["weight"].tolist(), "bias": head["bias"], "fitting_rows": len(fit)})
+        del features, model
+    write_json(run_dir / "pair_head.json", {
+        "version": 1, "labels": list(LABELS), "run_identity": pair_run_identity(run_dir),
+        "blend_weight": PAIR_BLEND_WEIGHT, "heads": heads,
+    })
+
+
+def score_pair_system(raw, normalized, run_dir, device):
+    artifact = read_json(run_dir / "pair_head.json")
+    if (artifact["version"] != 1 or artifact["labels"] != list(LABELS)
+            or artifact["run_identity"] != pair_run_identity(run_dir)
+            or len(artifact["heads"]) != len(MEMBER_CONFIGS)):
+        raise ValueError("The pair head does not match this run. Run pair-fit on its completed checkpoints.")
+    scores, _, _, _ = score_system(raw, normalized, run_dir, device, pair_heads=artifact["heads"])
+    baseline = scores["two_readings"]
+    adjusted = blend_negative_neutral(baseline, scores["conditional_neutral"], artifact["blend_weight"])
+    return baseline, adjusted
+
+
+def pair_experiment(data, run_dir, reference_dir, outer_fold, device):
+    reference = pair_run_manifest(data, reference_dir)
+    if reference["outer_fold"] == outer_fold or run_dir.resolve() == reference_dir.resolve():
+        raise ValueError("Use an outer fold and run directory different from the previously reviewed run.")
+    index_by_id = {key: i for i, key in enumerate(data.ids)}
+    reviewed = pair_rows(reference["test_ids"], index_by_id)
+    reviewed_groups = set(data.normalized[reviewed])
+
+    # Existing checkpoints belong to their saved IDs even if sklearn's splitting behavior changed.
+    split = None
+    if (run_dir / "system.json").exists():
+        manifest = pair_run_manifest(data, run_dir)
+        if manifest["outer_fold"] != outer_fold:
+            raise ValueError("The trial directory belongs to another outer fold.")
+        heldout = pair_rows(manifest["test_ids"], index_by_id)
+    else:
+        split = next(experiment_splits(data, [outer_fold]))
+        heldout = split.test
+    rows = np.array([idx for idx in heldout if data.normalized[idx] not in reviewed_groups], dtype=np.int64)
+    if set(data.labels[rows]) != set(LABEL_IDS.values()):
+        raise ValueError("The fresh evaluation subset needs examples from all three classes.")
+    print(f"Fold {outer_fold}: {len(rows)} fresh rows, {len(heldout) - len(rows)} previously reviewed rows excluded.",
+          flush=True)
+    if split is not None:
+        train_system(data, split, run_dir, device)
+    fit_pair_system(data, run_dir, device)
+    baseline, adjusted = score_pair_system(data.raw[rows], data.normalized[rows], run_dir, device)
+    gold = data.labels[rows]
+    before, after = baseline.argmax(axis=1), adjusted.argmax(axis=1)
+    eligible = baseline[:, 2] < np.minimum(baseline[:, 0], baseline[:, 1])
+    if not np.array_equal(baseline[:, 2], adjusted[:, 2]) or not np.array_equal(baseline[~eligible], adjusted[~eligible]):
+        raise RuntimeError("The pair head changed a protected probability.")
+    classes = np.arange(len(LABELS))
+    f1_before, f1_after = [f1_score(gold, pred, labels=classes, average=None, zero_division=0)
+                           for pred in (before, after)]
+    fixed = (before != gold) & (after == gold)
+    introduced = (before == gold) & (after != gold)
+    lines = [
+        f"Negative–neutral head | fresh outer fold {outer_fold}",
+        f"Reference fold {reference['outer_fold']} | holdout {len(heldout)} | overlaps excluded {len(heldout)-len(rows)}",
+        f"Evaluated {len(rows)} | eligible top-two negative/neutral {eligible.sum()} | fixed blend {PAIR_BLEND_WEIGHT:.2f}",
+        "Same three frozen encoders and same tweet readings for both decisions.",
+        "Metric          Baseline   Pair head      Change",
+    ]
+    for label, old, new in zip(("Macro-F1", *LABELS), [f1_before.mean(), *f1_before], [f1_after.mean(), *f1_after]):
+        lines.append(f"{label:<13} {old:10.5f}  {new:9.5f}  {new-old:+10.5f}")
+    lines.append(f"Changed {np.sum(before != after)} | mistakes fixed {fixed.sum()} | new mistakes {introduced.sum()}")
+    for source, target in (("negative", "neutral"), ("neutral", "negative")):
+        flips = (before == LABEL_IDS[source]) & (after == LABEL_IDS[target])
+        lines.append(f"{source} -> {target}: {flips.sum()} switches, {(flips & fixed).sum()} fixes, "
+                     f"{(flips & introduced).sum()} new mistakes")
+    for name, pred in (("Baseline", before), ("Pair head", after)):
+        matrix = confusion_matrix(gold, pred, labels=classes)
+        lines.append(f"{name} confusion matrix (rows gold, columns predicted; {', '.join(LABELS)}):\n{matrix}")
+    report = "\n".join(lines) + "\n"
+    write_csv(run_dir / "pair_predictions.csv",
+              ("id", "gold", "eligible", "baseline", "pair_head",
+               *(f"baseline_p_{label}" for label in LABELS), *(f"pair_p_{label}" for label in LABELS)),
+              ((data.ids[row], LABELS[gold[i]], bool(eligible[i]), LABELS[before[i]], LABELS[after[i]],
+                *baseline[i], *adjusted[i]) for i, row in enumerate(rows)))
+    (run_dir / "pair_report.txt").write_text(report, encoding="utf-8")
+    print(report, flush=True)
 
 
 def evaluate_predictions(data, indices, probabilities, eligible, alternates, adjustments):
@@ -1211,10 +1412,14 @@ def review_negative_neutral(data, run_dir, predictions_path):
     print(f"Review saved to {output}")
 
 
-def infer_benchmark(data_dir, run_dir, output, device):
+def infer_benchmark(data_dir, run_dir, output, device, pair_head=False):
     benchmark = read_tweets(data_dir / "benchmark.csv", labeled=False)
-    probabilities, _, _, _ = score_system(benchmark.raw, benchmark.normalized, run_dir, device)
-    labels = [LABELS[index] for index in probabilities["two_readings"].argmax(axis=1)]
+    if pair_head:
+        _, final = score_pair_system(benchmark.raw, benchmark.normalized, run_dir, device)
+    else:
+        probabilities, _, _, _ = score_system(benchmark.raw, benchmark.normalized, run_dir, device)
+        final = probabilities["two_readings"]
+    labels = [LABELS[index] for index in final.argmax(axis=1)]
     write_csv(output, ("id", "label"), zip(benchmark.ids, labels))
     with output.open(encoding="utf-8", newline="") as handle:
         reader = csv.reader(handle)
@@ -1253,7 +1458,7 @@ def run_oof(data, run_dir, device, reuse_holdout):
                     run_dir, "oof_predictions.csv")
 
 
-def homework_package(data_dir, run_dir, output, student_id, device):
+def homework_package(data_dir, run_dir, output, student_id, device, pair_head=False):
     if not student_id.isascii() or not student_id.isdecimal():
         raise ValueError("Provide a numeric student ID from the course roster.")
     check_run(run_dir)
@@ -1261,7 +1466,7 @@ def homework_package(data_dir, run_dir, output, student_id, device):
     if hashlib.sha256((data_dir / "dataset.csv").read_bytes()).hexdigest() != training_manifest["dataset_sha256"]:
         raise ValueError("The dataset to package differs from the one used for training.")
     output.mkdir(parents=True, exist_ok=True)
-    original_csv = infer_benchmark(data_dir, run_dir, output / "predictions.csv", device)
+    original_csv = infer_benchmark(data_dir, run_dir, output / "predictions.csv", device, pair_head=pair_head)
     package_name = f"HW3_{student_id}"
     archive_path = output / f"{package_name}.zip"
     with tempfile.TemporaryDirectory(prefix=".hw3-package-", dir=output) as temporary:
@@ -1274,6 +1479,11 @@ def homework_package(data_dir, run_dir, output, student_id, device):
                 Path("dataset/dataset.csv"): data_dir / "dataset.csv",
                 Path("dataset/benchmark.csv"): data_dir / "benchmark.csv",
             }
+            if pair_head:
+                files[Path("pair_head.json")] = run_dir / "pair_head.json"
+                for name in ("pair_report.txt", "pair_predictions.csv"):
+                    if (run_dir / name).is_file():
+                        files[Path(name)] = run_dir / name
             for name in ("system.json", "environment.json", "splits.json"):
                 files[Path(name)] = run_dir / name
             for file in (run_dir / "tokenizer").iterdir():
@@ -1290,13 +1500,15 @@ def homework_package(data_dir, run_dir, output, student_id, device):
             for relative, source in files.items():
                 bundle.write(source, (Path(package_name) / relative).as_posix())
             bundle.writestr(f"{package_name}/requirements.txt", PACKAGE_REQUIREMENTS)
+            prediction_option = " --pair-head" if pair_head else ""
+            base_evaluation = "# Evaluate the original ensemble on the holdout\n" if pair_head else ""
             bundle.writestr(f"{package_name}/README.md", f"""# HW3 airline-tweet sentiment
 
 Install with `python -m pip install -r requirements.txt`. From this folder:
 
 ```text
-python main.py predict --run-dir . --output predictions.csv
-python main.py evaluate --run-dir .
+python main.py predict --run-dir . --output predictions.csv{prediction_option}
+{base_evaluation}python main.py evaluate --run-dir .
 ```
 
 The packaged weights use the course dataset and outer fold {training_manifest["outer_fold"]}.
@@ -1306,7 +1518,9 @@ The training and validation plots are inside `saved_models`.
         with ZipFile(archive) as bundle:
             bundle.extractall(extracted)
         project = extracted / package_name
-        regenerated = infer_benchmark(project / "dataset", project, temporary / "regenerated.csv", device)
+        regenerated = infer_benchmark(
+            project / "dataset", project, temporary / "regenerated.csv", device, pair_head=pair_head,
+        )
         if original_csv.read_bytes() != regenerated.read_bytes():
             raise RuntimeError("Reloading the packaged system produced a different CSV.")
         archive.replace(archive_path)
@@ -1331,6 +1545,8 @@ def main():
         "train": "Train and calibrate three independent BERTs for the chosen outer fold.",
         "evaluate": "Compare all stages on the run's labeled held-out rows.",
         "review-errors": "Review negative–neutral errors and correctly classified questions from saved holdout predictions.",
+        "pair-fit": "Fit auxiliary negative–neutral heads on an existing completed run.",
+        "pair-experiment": "Fit and compare the negative–neutral heads on a fresh grouped holdout.",
         "oof": "Repeat the full recipe for all ten outer folds.",
         "predict": "Generate and validate the benchmark submission CSV.",
         "package": "Create the coursework ZIP and verify its reloaded predictions.",
@@ -1341,6 +1557,10 @@ def main():
         command.add_argument("--data-dir", type=Path, default=ROOT / "dataset")
         if name in {"prepare", "train"}:
             command.add_argument("--outer-fold", type=int, choices=range(1, 11), default=2)
+        if name == "pair-experiment":
+            command.add_argument("--outer-fold", type=int, choices=range(1, 11), default=3)
+            command.add_argument("--reference-run", type=Path, required=True,
+                                 help="Previously reviewed run containing its original splits.json.")
         if name == "review-errors":
             command.add_argument("--predictions", type=Path, help="Defaults to heldout_predictions.csv in the run directory.")
         if name not in {"prepare", "review-errors"}:
@@ -1348,6 +1568,7 @@ def main():
         if name == "oof":
             command.add_argument("--reuse-holdout", type=Path, help="Reuse a completed, matching outer fold 2 run.")
         if name in {"predict", "package"}:
+            command.add_argument("--pair-head", action="store_true", help="Use the fitted binary head for eligible tweets.")
             command.add_argument("--output", type=Path, required=True,
                                  help="Destination CSV file." if name == "predict" else "Destination directory.")
         if name == "package":
@@ -1355,13 +1576,20 @@ def main():
     args = parser.parse_args()
 
     if args.command == "predict":
-        infer_benchmark(args.data_dir, args.run_dir, args.output, choose_device(args.device))
+        infer_benchmark(args.data_dir, args.run_dir, args.output, choose_device(args.device), pair_head=args.pair_head)
         return
     if args.command == "package":
-        homework_package(args.data_dir, args.run_dir, args.output, args.student_id, choose_device(args.device))
+        homework_package(args.data_dir, args.run_dir, args.output, args.student_id,
+                         choose_device(args.device), pair_head=args.pair_head)
         return
 
     data = read_tweets(args.data_dir / "dataset.csv", labeled=True)
+    if args.command == "pair-fit":
+        fit_pair_system(data, args.run_dir, choose_device(args.device))
+        return
+    if args.command == "pair-experiment":
+        pair_experiment(data, args.run_dir, args.reference_run, args.outer_fold, choose_device(args.device))
+        return
     if args.command == "review-errors":
         predictions = args.predictions or args.run_dir / "heldout_predictions.csv"
         if not predictions.is_file():
