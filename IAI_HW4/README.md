@@ -14,8 +14,11 @@ Open `src/iai_hw4.ipynb` in Google Colab and run the cells in order.
    that token as its value, and turn on **Notebook access**. Kagglehub reads it
    automatically. Your Google account and Kaggle account do not need to match.
 5. Run the install and download cells. `DATA_DIR` is the downloaded files' directory,
-   normally `data/raw` under this project. Files inside the competition download
-   may themselves be archives; inspect the file listing before loading images.
+   which defaults to the `IAI_HW4` project root. The downloader copies the contents
+   of Kaggle's `public/` folder directly here, so paths are `IAI_HW4/train/`,
+   `IAI_HW4/submission/`, and the label CSVs. Existing files are reused unless
+   `force_download=True`. Kagglehub keeps its normal cache outside the project.
+   Other archives are left as downloaded; inspect the file listing before loading images.
 
 If you prefer an interactive token prompt, run the download cell with
 `download_competition(login=True)`. Keep tokens out of source code and cell output.

@@ -6,9 +6,10 @@ Never put your token in this module or in notebook source code.
 """
 
 from pathlib import Path
+import shutil
 
 COMPETITION = "hw-4-ai-generated-image-detection"
-DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "data" / "raw"
+DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[1]
 
 
 def download_competition(
@@ -21,7 +22,10 @@ def download_competition(
 
     kagglehub automatically reads Colab Secrets, environment credentials,
     or credentials configured on your machine. Downloads are reused unless
-    force_download=True. Login and download happen only when called.
+    force_download=True. The optional public/ wrapper is removed when copying
+    data from the Kaggle cache to output_dir (the HW4 project root by default).
+    Existing files are reused unless force_download=True.
+    Login and download happen only when called.
     """
     import kagglehub
     from kagglehub.exceptions import UnauthenticatedError
@@ -34,7 +38,6 @@ def download_competition(
     try:
         path = kagglehub.competition_download(
             COMPETITION,
-            output_dir=str(destination),
             force_download=force_download,
         )
     except UnauthenticatedError as exc:
@@ -45,7 +48,25 @@ def download_competition(
             "prompt. Use credentials from the Kaggle account that joined the "
             "competition. Your Colab Google account can be different."
         ) from exc
-    return Path(path)
+    downloaded = Path(path)
+    source = downloaded / "public" if (downloaded / "public").is_dir() else downloaded
+    if source.resolve() == destination:
+        return destination
+
+    # Reject project-file collisions before copying any downloaded data.
+    protected = {"src", ".git", ".gitignore", "README.md", "requirements.txt"}
+    for entry in source.iterdir():
+        if entry.name in protected and (destination / entry.name).exists():
+            raise FileExistsError(f"Downloaded data conflicts with project file: {entry.name}")
+
+    for entry in source.rglob("*"):
+        target = destination / entry.relative_to(source)
+        if entry.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif force_download or not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(entry, target)
+    return destination
 
 
 if __name__ == "__main__":

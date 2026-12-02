@@ -12,3 +12,10 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 .venv/
+
+# Competition files placed directly in the project root
+/train/
+/submission/
+/train_labels.csv
+/submission_labels.csv
+/public/
