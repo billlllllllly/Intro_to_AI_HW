@@ -1,0 +1,14 @@
+# Credentials and local configuration
+.kaggle/
+kaggle.json
+access_token
+.env
+.env.*
+!.env.example
+
+# Downloaded competition data and local Python/notebook state
+data/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
