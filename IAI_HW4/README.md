@@ -2,6 +2,48 @@
 
 Open `src/iai_hw4.ipynb` in Google Colab and run the cells in order.
 
+## Test and train the CNN
+
+Select a GPU runtime in Colab. After the download cells, section 5 trains the CNN and
+section 6 uses the best validation checkpoint to predict the Kaggle labels.
+
+| Mode | Data and purpose | Default epochs |
+| --- | --- | --- |
+| `smoke` | Up to about 32 available training images. Checks the pipeline on a partial local download. | 1 |
+| `quick` | About 2,048 images from the complete training set. This is the notebook default. | 2 |
+| `full` | All 36,000 labeled images, split into 30,600 for training and 5,400 for validation. | 12 |
+
+From the `IAI_HW4` directory, these commands use the same entry points as Colab:
+
+```bash
+python -m pip install -r requirements.txt
+python train.py --mode smoke
+# After downloading the full competition:
+python train.py --mode full
+python inference.py --checkpoint runs/full/saved_models/best_model.pth --output runs/full/submission_labels.csv
+```
+
+The CNN learns from scratch. It takes native-resolution patches where possible, and combines
+RGB features with the difference from a Gaussian-smoothed image and neighboring-pixel
+residuals. During training, 45% of clean crops receive one random degradation (JPEG, blur,
+or downsampling). That probability is adjustable with `--degradation-prob`. Training uses
+binary cross-entropy with logits, AdamW, and a cosine learning rate schedule.
+
+The training and validation split is seeded (42 by default) and stratified by both label and
+degradation before augmentation. Validation and inference average five fixed crop scores per
+image. The model receives pixel data. The degradation labels are used to split, augment and
+evaluate the training data. Validation measures the supplied training distribution. The two
+unseen test generators cannot be evaluated separately using the provided labels.
+
+Each run writes `runs/<mode>/history.csv` with overall and per-degradation validation
+accuracy, plus `saved_models/best_model.pth` under that run. The highest overall validation
+accuracy wins, breaking ties by validation loss. In full mode the notebook also creates
+`runs/full/submission_labels.csv` with one integer per original template ID (0 real,
+1 AI-generated). The input template stays in the data directory. Use a mounted Drive path
+for `RUN_DIR` in the notebook to keep artifacts after the Colab runtime ends.
+
+## Download the competition data
+
 1. Push this project to `https://github.com/billlllllllly/Intro_to_AI_HW`.
    The notebook already uses this clone URL and `PROJECT_SUBDIR = "IAI_HW4"`.
    The clone setup assumes a publicly readable repository.

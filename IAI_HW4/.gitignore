@@ -19,3 +19,4 @@ __pycache__/
 /train_labels.csv
 /submission_labels.csv
 /public/
+/runs/
