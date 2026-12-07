@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 
 import torch
 
-from src.cnn import TextureCNN
+from src.cnn import FEATURES, build_model
 from src.image_data import ImagePatches, make_loader, read_samples
 
 
@@ -15,20 +15,25 @@ PROJECT = Path(__file__).resolve().parent
 
 
 @torch.inference_mode()
-def predict(data_dir, checkpoint, output, batch_size=12, workers=2):
+def predict(data_dir, checkpoint, output, batch_size=None, workers=2):
     template = data_dir / "submission_labels.csv"
     if output.resolve() == template.resolve():
         raise ValueError("Choose a separate output path so the input submission template is preserved.")
     samples = read_samples(data_dir, "submission")  # Keeps and validates every template ID.
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    model = TextureCNN()
+    # Checkpoints from the original notebook predate the model and view settings.
+    version = saved.get("model", "v1")
+    model = build_model(version, saved.get("features", FEATURES), saved.get("rgb_drop", 0.0))
     model.load_state_dict(saved["model_state"])
     model.to(device).eval()
-    dataset = ImagePatches(samples, saved["patch_size"])
+    dataset = ImagePatches(samples, saved["patch_size"], context_scale=saved.get("context_scale", 1.0))
+    if batch_size is None:
+        batch_size = max(1, 60 // dataset.views)
     loader = make_loader(dataset, batch_size, workers, device)
 
-    print(f"Predicting {len(samples):,} images on {device} with checkpoint epoch {saved['epoch']}.", flush=True)
+    print(f"Predicting {len(samples):,} images on {device} with {version}, epoch {saved['epoch']}, "
+          f"{dataset.views} crops per image.", flush=True)
     predictions = []
     for step, (crops, ids) in enumerate(loader, 1):
         with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
@@ -60,13 +65,20 @@ def predict(data_dir, checkpoint, output, batch_size=12, workers=2):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=PROJECT)
-    parser.add_argument("--checkpoint", type=Path, default=PROJECT / "runs/full/saved_models/best_model.pth")
-    parser.add_argument("--output", type=Path, default=PROJECT / "runs/full/submission_labels.csv")
-    parser.add_argument("--batch-size", type=int, default=12, help="Number of five-crop images per batch")
+    parser.add_argument("--checkpoint", type=Path, help="Default: the full V2 run, falling back to V1")
+    parser.add_argument("--output", type=Path, help="Default: submission_labels.csv in the selected run")
+    parser.add_argument("--batch-size", type=int, help="Images per batch. Defaults to about 60 crops.")
     parser.add_argument("--workers", type=int, default=2)
     args = parser.parse_args()
-    if args.batch_size < 1 or args.workers < 0:
+    if (args.batch_size is not None and args.batch_size < 1) or args.workers < 0:
         parser.error("Use batch size >= 1 and workers >= 0.")
+    if args.checkpoint is None:
+        v2 = PROJECT / "runs/v2/full/saved_models/best_model.pth"
+        v1 = PROJECT / "runs/full/saved_models/best_model.pth"
+        args.checkpoint = v1 if v1.is_file() and not v2.is_file() else v2
+    if args.output is None:
+        folder = args.checkpoint.parent
+        args.output = (folder.parent if folder.name == "saved_models" else folder) / "submission_labels.csv"
     predict(args.data_dir, args.checkpoint, args.output, args.batch_size, args.workers)
 
 

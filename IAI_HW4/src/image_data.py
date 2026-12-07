@@ -109,64 +109,141 @@ def split_training(samples, val_fraction=0.15, seed=42, limit=None):
     return train, valid
 
 
-def degrade_patch(patch, kind):
-    """Simulate one of the three competition degradations on a training crop."""
+# JPEG quality, Gaussian radius, and remaining fraction of each side.
+SEVERITIES = {
+    "mild": {"jpeg": (65, 95), "blur": (0.3, 1.0), "lowres": (0.65, 0.9)},
+    "standard": {"jpeg": (45, 90), "blur": (0.4, 1.5), "lowres": (0.4, 0.8)},
+    "strong": {"jpeg": (30, 70), "blur": (0.8, 2.0), "lowres": (0.3, 0.65)},
+}
+# Every paired validation condition is generated from the same held-out clean images.
+CHECK_STRENGTHS = {"jpeg": 60, "blur": 1.0, "lowres": 0.5}
+QUARTER_TURNS = (None, Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_180,
+                 Image.Transpose.ROTATE_270)
+
+
+def degrade_patch(patch, kind, *, severity="standard", strength=None, rng=random):
+    """Apply a random training strength or an explicit, reproducible evaluation value."""
+    if strength is None:
+        bounds = SEVERITIES[severity][kind]
+        strength = rng.randint(*bounds) if kind == "jpeg" else rng.uniform(*bounds)
     if kind == "jpeg":
         with io.BytesIO() as buffer:
-            patch.save(buffer, format="JPEG", quality=random.randint(45, 90))
+            patch.save(buffer, format="JPEG", quality=strength)
             buffer.seek(0)
             with Image.open(buffer) as encoded:
                 return encoded.convert("RGB")
     if kind == "blur":
-        return patch.filter(ImageFilter.GaussianBlur(random.uniform(0.4, 1.5)))
+        return patch.filter(ImageFilter.GaussianBlur(strength))
     if kind == "lowres":
-        edge = max(1, round(patch.width * random.uniform(0.4, 0.8)))
-        small = patch.resize((edge, edge), Image.Resampling.BOX)
+        size = tuple(max(1, round(side * strength)) for side in patch.size)
+        small = patch.resize(size, Image.Resampling.BOX)
         return small.resize(patch.size, Image.Resampling.BICUBIC)
     raise ValueError(f"Unknown degradation: {kind}")
 
 
+@dataclass(frozen=True)
+class Augmentation:
+    rotations: bool = True
+    grayscale_prob: float = 0.2
+    combined_prob: float = 0.2
+    severity: str = "standard"
+
+    def apply(self, image, clean, degradation_prob):
+        # Sampling one seed per image keeps later crop locations independent of
+        # the number of operations used for a particular degradation policy.
+        rng = random.Random(random.getrandbits(64))
+        turn = rng.choice(QUARTER_TURNS)
+        if self.rotations and turn is not None:
+            image = image.transpose(turn)
+        # Together with quarter turns, mirroring also covers vertical flips.
+        if rng.random() < 0.5:
+            image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        if rng.random() < self.grayscale_prob:
+            image = image.convert("L").convert("RGB")
+        if clean and rng.random() < degradation_prob:
+            if rng.random() < self.combined_prob:
+                image = degrade_patch(image, "lowres", severity=self.severity, rng=rng)
+                kind = "jpeg"
+            else:
+                kind = rng.choice(DEGRADATIONS[1:])
+            image = degrade_patch(image, kind, severity=self.severity, rng=rng)
+        return image
+
+
+def crop_at(image, size, x, y, scale=1.0):
+    """Take a crop at a relative location, resizing only the wider view or small inputs."""
+    edge = min(round(scale * size), image.width, image.height)
+    left = round(x * (image.width - edge))
+    top = round(y * (image.height - edge))
+    patch = image.crop((left, top, left + edge, top + edge))
+    if edge != size:
+        patch = patch.resize((size, size), Image.Resampling.BICUBIC)
+    return patch
+
+
+def to_pixels(patch):
+    # Keep multi-view loader batches compact. The network normalizes on its device.
+    return torch.from_numpy(np.array(patch, dtype=np.uint8)).permute(2, 0, 1)
+
+
 class ImagePatches(Dataset):
-    def __init__(self, samples, patch_size, *, training=False, degradation_prob=0.45):
+    def __init__(self, samples, patch_size, *, training=False, degradation_prob=0.45,
+                 augmentation=None, context_scale=1.0, condition=None):
+        if training and condition is not None:
+            raise ValueError("Fixed validation conditions cannot be used for training.")
         self.samples = samples
         self.patch_size = patch_size
         self.training = training
         self.degradation_prob = degradation_prob
+        self.augmentation = augmentation
+        self.scales = (1.0, context_scale) if context_scale > 1 else (1.0,)
+        self.condition = condition
+        self.views = (1 if training else len(EVAL_OFFSETS)) * len(self.scales)
 
     def __len__(self):
         return len(self.samples)
 
+    def _legacy_crop(self, image, clean):
+        # Reproduce the original single-crop training policy for the V1 baseline.
+        size = self.patch_size
+        edge = min(size, image.width, image.height)
+        left = random.randint(0, image.width - edge)
+        top = random.randint(0, image.height - edge)
+        patch = image.crop((left, top, left + edge, top + edge))
+        if edge < size:
+            patch = patch.resize((size, size), Image.Resampling.BICUBIC)
+        if random.random() < 0.5:
+            patch = patch.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        if clean and random.random() < self.degradation_prob:
+            patch = degrade_patch(patch, random.choice(DEGRADATIONS[1:]))
+        return to_pixels(patch)
+
     def __getitem__(self, index):
         sample = self.samples[index]
         with Image.open(sample.path) as opened:
-            image = opened.convert("RGB")  # Also handles grayscale images in train/.
-        size = self.patch_size
-        edge = min(size, image.width, image.height)
-        dx, dy = image.width - edge, image.height - edge
+            image = opened.convert("RGB")
+        clean = sample.degradation == "clean"
+        if self.training and self.augmentation is None:
+            return self._legacy_crop(image, clean), sample.label, sample.degradation
 
-        def crop_at(x, y):
-            patch = image.crop((x, y, x + edge, y + edge))
-            if edge < size:
-                patch = patch.resize((size, size), Image.Resampling.BICUBIC)
-            return patch
-
-        def tensor(patch):
-            # Keep loader batches compact. The CNN normalizes pixels on its device.
-            return torch.from_numpy(np.array(patch, dtype=np.uint8)).permute(2, 0, 1)
-
+        offsets = EVAL_OFFSETS
         if self.training:
-            patch = crop_at(random.randint(0, dx), random.randint(0, dy))
-            if random.random() < 0.5:
-                patch = patch.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            if sample.degradation == "clean" and random.random() < self.degradation_prob:
-                patch = degrade_patch(patch, random.choice(DEGRADATIONS[1:]))
-            pixels = tensor(patch)
-        else:
-            pixels = torch.stack([tensor(crop_at(round(x * dx), round(y * dy)))
-                                  for x, y in EVAL_OFFSETS])
+            # Both scales see the same image, orientation and degradation.
+            image = self.augmentation.apply(image, clean, self.degradation_prob)
+            offsets = ((random.random(), random.random()),)
+        elif self.condition == "gray":
+            image = image.convert("L").convert("RGB")
+        elif self.condition in CHECK_STRENGTHS:
+            image = degrade_patch(image, self.condition, strength=CHECK_STRENGTHS[self.condition])
+
+        pixels = torch.stack([
+            to_pixels(crop_at(image, self.patch_size, x, y, scale))
+            for x, y in offsets for scale in self.scales
+        ])
         if sample.label is None:
             return pixels, sample.image_id
-        return pixels, sample.label, sample.degradation
+        group = f"paired_{self.condition}" if self.condition else sample.degradation
+        return pixels, sample.label, group
 
 
 def make_loader(dataset, batch_size, workers, device, *, shuffle=False, seed=42):
