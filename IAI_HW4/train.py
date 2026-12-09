@@ -1,4 +1,4 @@
-"""Train the HW4 detector or compare V2 settings on the same stratified split."""
+"""Train the HW4 CNN versions on the same stratified split."""
 
 import argparse
 import csv
@@ -10,14 +10,13 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
-from src.cnn import FEATURES, build_model
+from src.cnn import FEATURES, batch_scores, build_model
 from src.experiments import STUDIES, save_comparison, selection_key
 from src.image_data import (
     DEGRADATIONS, SEVERITIES, Augmentation, ImagePatches, make_loader, read_samples, split_training,
 )
-from src.validation import METRICS, validate, validation_loader
+from src.validation import DETAIL_METRICS, METRICS, validate, validation_loader
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -30,20 +29,15 @@ def train_epoch(model, loader, optimizer, scaler, device):
     loss_sum = torch.zeros((), device=device)
     correct = torch.zeros((), dtype=torch.long, device=device)
     for step, (pixels, labels, _) in enumerate(loader, 1):
-        pixels = pixels.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
-            # Learn from every scale independently. Score each image by its mean logit.
-            crops = pixels.reshape(-1, *pixels.shape[-3:])
-            logits = model(crops).float().view(len(labels), -1)
-            targets = labels.float()[:, None].expand_as(logits)
-            loss = F.binary_cross_entropy_with_logits(logits, targets)
+            logits, loss = batch_scores(model, pixels, device, labels)
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
         loss_sum += loss.detach() * len(labels)
-        correct += ((logits.detach().mean(dim=1) >= 0) == labels).sum()
+        correct += ((logits.detach() >= 0) == labels).sum()
         if step % 200 == 0:
             print(f"  training batch {step}/{len(loader)}", flush=True)
     total = len(loader.dataset)
@@ -66,21 +60,22 @@ def train(args, train_samples, valid_samples, run_dir):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    v2 = args.model == "v2"
+    use_macro = args.model != "v1"
+    adaptive = args.model == "v3"
     print(f"{args.mode} | {args.model} | {device} | {len(train_samples):,} train / "
           f"{len(valid_samples):,} validation", flush=True)
     augmentation = None
-    if v2:
+    if args.model != "v1":
         augmentation = Augmentation(rotations=args.rotations, grayscale_prob=args.grayscale_prob,
                                     combined_prob=args.combined_prob, severity=args.severity)
     train_data = ImagePatches(train_samples, args.patch_size, training=True,
                               context_scale=args.context_scale, augmentation=augmentation,
-                              degradation_prob=args.degradation_prob)
+                              degradation_prob=args.degradation_prob, adaptive=adaptive)
     train_loader = make_loader(train_data, args.batch_size, args.workers, device,
-                               shuffle=True, seed=args.seed)
+                               shuffle=True, seed=args.seed, adaptive=adaptive)
     valid_loader = validation_loader(valid_samples, args.patch_size, args.context_scale,
                                      args.paired_per_class, args.batch_size * train_data.views,
-                                     args.workers, device)
+                                     args.workers, device, adaptive=adaptive)
     model = build_model(args.model, args.features, args.rgb_drop).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.001)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs,
@@ -92,6 +87,8 @@ def train(args, train_samples, valid_samples, run_dir):
     settings = {k: v for k, v in vars(args).items() if k not in ("run_dir", "data_dir")}
     (run_dir / "config.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     fields = ["epoch", "lr", "train_loss", "train_acc", *METRICS]
+    if adaptive:
+        fields.extend(DETAIL_METRICS)
     best, best_overall = None, None
     with (run_dir / "history.csv").open("w", encoding="utf-8", newline="") as history:
         log = csv.DictWriter(history, fieldnames=fields)
@@ -114,10 +111,10 @@ def train(args, train_samples, valid_samples, run_dir):
             row = {"epoch": epoch, **metrics}
             state = {**settings, "model_state": model.state_dict(), "epoch": epoch,
                      "val_accuracy": metrics["val_acc"], "val_macro_acc": metrics["val_macro_acc"]}
-            if best is None or selection_key(row, v2) > selection_key(best, v2):
+            if best is None or selection_key(row, use_macro) > selection_key(best, use_macro):
                 save_checkpoint(models / "best_model.pth", state)
                 best = row
-            if v2 and (best_overall is None or selection_key(row, False) > selection_key(best_overall, False)):
+            if use_macro and (best_overall is None or selection_key(row, False) > selection_key(best_overall, False)):
                 save_checkpoint(models / "best_overall.pth", state)
                 best_overall = row
     print(f"Selected epoch {best['epoch']} in {models / 'best_model.pth'}", flush=True)
@@ -130,11 +127,11 @@ def parse_args():
     parser.add_argument("--run-dir", type=Path, help="Output directory for one run or study")
     parser.add_argument("--mode", choices=PRESETS, default="quick",
                         help="Only smoke accepts a partial local training set")
-    parser.add_argument("--model", choices=("v1", "v2"), default="v2")
+    parser.add_argument("--model", choices=("v1", "v2", "v3"), default="v2")
     parser.add_argument("--study", choices=STUDIES, default="single",
                         help="Run one model or compare settings in separate trial folders")
     parser.add_argument("--epochs", type=int)
-    parser.add_argument("--batch-size", type=int, help="Images per batch (V2: 32, V1: 64)")
+    parser.add_argument("--batch-size", type=int, help="Images per batch (V2/V3: 32, V1: 64)")
     parser.add_argument("--patch-size", type=int, default=160)
     parser.add_argument("--workers", type=int, help="Data loader workers (smoke: 0, otherwise: 2)")
     parser.add_argument("--lr", type=float, default=0.0007)
@@ -143,7 +140,7 @@ def parse_args():
     parser.add_argument("--val-fraction", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--paired-per-class", type=int, help="Clean validation images per label for fixed checks")
-    v2 = parser.add_argument_group("V2 training")
+    v2 = parser.add_argument_group("V2 and V3 training")
     v2.add_argument("--features", nargs="+", choices=FEATURES, default=FEATURES)
     v2.add_argument("--context-scale", type=float, default=1.5, help="1 disables the wider crop")
     v2.add_argument("--rotations", action=argparse.BooleanOptionalAction, default=True)
@@ -162,7 +159,7 @@ def parse_args():
     if args.epochs is None:
         args.epochs = PRESETS[args.mode][1]
     if args.batch_size is None:
-        args.batch_size = 32 if args.model == "v2" else 64
+        args.batch_size = 64 if args.model == "v1" else 32
     if args.workers is None:
         args.workers = 0 if args.mode == "smoke" else 2
     if args.paired_per_class is None:
@@ -186,7 +183,7 @@ def main():
     train_samples, valid = split_training(samples, args.val_fraction, args.seed, PRESETS[args.mode][0])
     if args.mode == "smoke":
         print("Partial-data check. Use full mode to measure performance.", flush=True)
-    default_dir = PROJECT / "runs" / ("v2" if args.model == "v2" else "") / args.mode
+    default_dir = PROJECT / "runs" / (args.model if args.model != "v1" else "") / args.mode
     if args.study != "single":
         default_dir = default_dir / "studies" / args.study
     run_dir = args.run_dir or default_dir

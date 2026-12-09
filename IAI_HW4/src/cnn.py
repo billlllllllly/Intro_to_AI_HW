@@ -28,6 +28,35 @@ class CropCNN(nn.Module):
         return self(crops.flatten(0, 1)).float().reshape(images, views).mean(dim=1)
 
 
+def batch_scores(model, crops, device, labels=None):
+    """Return one logit per image and, during training, its mean-per-image BCE loss."""
+    if isinstance(crops, torch.Tensor):
+        pixels = crops.to(device, non_blocking=True)
+        logits = model(pixels.reshape(-1, *pixels.shape[-3:])).float().view(len(pixels), -1)
+        loss = None
+        if labels is not None:
+            targets = labels.float()[:, None].expand_as(logits)
+            loss = F.binary_cross_entropy_with_logits(logits, targets)
+        return logits.mean(dim=1), loss
+
+    groups, counts = crops
+    counts = counts.to(device, non_blocking=True)
+    parts, indices = [], []
+    for pixels, owners in groups:
+        parts.append(model(pixels.to(device, non_blocking=True)).float())
+        indices.append(owners.to(device, non_blocking=True))
+    logits, owners = torch.cat(parts), torch.cat(indices)
+
+    def image_means(values):
+        return values.new_zeros(len(counts)).index_add_(0, owners, values) / counts
+
+    loss = None
+    if labels is not None:
+        errors = F.binary_cross_entropy_with_logits(logits, labels[owners].float(), reduction="none")
+        loss = image_means(errors).mean()
+    return image_means(logits), loss
+
+
 class TextureCNN(CropCNN):
     """Combine RGB context with local high-frequency evidence from the same crop."""
 
@@ -187,6 +216,6 @@ class ForensicCNN(CropCNN):
 def build_model(version, features=FEATURES, rgb_drop=0.15):
     if version == "v1":
         return TextureCNN()
-    if version == "v2":
+    if version in ("v2", "v3"):
         return ForensicCNN(features, rgb_drop)
     raise ValueError(f"Unsupported model version: {version}")

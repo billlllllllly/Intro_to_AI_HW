@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .cnn import FEATURES
-from .validation import METRICS
+from .validation import DETAIL_METRICS, METRICS
 
 
 STUDIES = {
@@ -60,7 +60,8 @@ def save_comparison(run_dir, results):
     temp = Path(file.name)
     try:
         with file:
-            writer = csv.DictWriter(file, fieldnames=["trial", "epoch", *METRICS])
+            details = [name for name in DETAIL_METRICS if name in ranked[0]]
+            writer = csv.DictWriter(file, fieldnames=["trial", "epoch", *METRICS, *details])
             writer.writeheader()
             writer.writerows(ranked)
         temp.replace(run_dir / "comparison.csv")

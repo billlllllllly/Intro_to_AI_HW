@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 
 import torch
 
-from src.cnn import FEATURES, build_model
+from src.cnn import FEATURES, batch_scores, build_model
 from src.image_data import ImagePatches, make_loader, read_samples
 
 
@@ -27,17 +27,19 @@ def predict(data_dir, checkpoint, output, batch_size=None, workers=2):
     model = build_model(version, saved.get("features", FEATURES), saved.get("rgb_drop", 0.0))
     model.load_state_dict(saved["model_state"])
     model.to(device).eval()
-    dataset = ImagePatches(samples, saved["patch_size"], context_scale=saved.get("context_scale", 1.0))
+    adaptive = version == "v3"
+    dataset = ImagePatches(samples, saved["patch_size"], context_scale=saved.get("context_scale", 1.0),
+                           adaptive=adaptive)
     if batch_size is None:
         batch_size = max(1, 60 // dataset.views)
-    loader = make_loader(dataset, batch_size, workers, device)
+    loader = make_loader(dataset, batch_size, workers, device, adaptive=adaptive)
 
     print(f"Predicting {len(samples):,} images on {device} with {version}, epoch {saved['epoch']}, "
-          f"{dataset.views} crops per image.", flush=True)
+          f"up to {dataset.views} crops per image.", flush=True)
     predictions = []
     for step, (crops, ids) in enumerate(loader, 1):
         with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
-            logits = model.image_logits(crops.to(device, non_blocking=True))
+            logits, _ = batch_scores(model, crops, device)
         logits = logits.cpu()
         if not torch.isfinite(logits).all():
             raise ValueError("Non-finite model score while generating predictions.")

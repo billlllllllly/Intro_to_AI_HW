@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image, ImageFilter
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, default_collate
 
 
 DEGRADATIONS = ("clean", "jpeg", "blur", "lowres")
@@ -170,15 +170,23 @@ class Augmentation:
         return image
 
 
-def crop_at(image, size, x, y, scale=1.0):
-    """Take a crop at a relative location, resizing only the wider view or small inputs."""
+def crop_box(image, size, x, y, scale):
     edge = min(round(scale * size), image.width, image.height)
     left = round(x * (image.width - edge))
     top = round(y * (image.height - edge))
-    patch = image.crop((left, top, left + edge, top + edge))
-    if edge != size:
+    return left, top, left + edge, top + edge
+
+
+def extract_crop(image, box, size):
+    patch = image.crop(box)
+    if patch.width != size:
         patch = patch.resize((size, size), Image.Resampling.BICUBIC)
     return patch
+
+
+def crop_at(image, size, x, y, scale=1.0):
+    """Take a crop at a relative location with the original V1/V2 sizing policy."""
+    return extract_crop(image, crop_box(image, size, x, y, scale), size)
 
 
 def to_pixels(patch):
@@ -186,9 +194,40 @@ def to_pixels(patch):
     return torch.from_numpy(np.array(patch, dtype=np.uint8)).permute(2, 0, 1)
 
 
+def adaptive_crops(image, patch_size, offsets, scales):
+    """Choose the native side from the source resolution, then score each box once."""
+    short_side = min(image.size)
+    if short_side >= round(1.5 * patch_size):
+        native = patch_size
+    elif short_side >= patch_size:
+        native = round(0.8 * patch_size)
+    else:
+        native = min(short_side, round(0.6 * patch_size))
+    # The minimum keeps every spatial layer usable even with one tiny crop in a batch.
+    output_size = max(32, native)
+    boxes = dict.fromkeys(crop_box(image, native, x, y, scale)
+                          for x, y in offsets for scale in scales)
+    return torch.stack([to_pixels(extract_crop(image, box, output_size)) for box in boxes])
+
+
+def collate_adaptive(batch):
+    """Pack equal-sized views together and retain the source image index for each view."""
+    views, *fields = zip(*batch)
+    by_size = defaultdict(list)
+    for image_index, image_views in enumerate(views):
+        by_size[image_views.shape[-1]].append((image_index, image_views))
+    groups = []
+    for entries in by_size.values():
+        pixels = torch.cat([v for _, v in entries])
+        owners = torch.cat([torch.full((len(v),), i, dtype=torch.long) for i, v in entries])
+        groups.append((pixels, owners))
+    counts = torch.tensor([len(v) for v in views], dtype=torch.long)
+    return (groups, counts), *(default_collate(field) for field in fields)
+
+
 class ImagePatches(Dataset):
     def __init__(self, samples, patch_size, *, training=False, degradation_prob=0.45,
-                 augmentation=None, context_scale=1.0, condition=None):
+                 augmentation=None, context_scale=1.0, condition=None, adaptive=False):
         if training and condition is not None:
             raise ValueError("Fixed validation conditions cannot be used for training.")
         self.samples = samples
@@ -198,6 +237,7 @@ class ImagePatches(Dataset):
         self.augmentation = augmentation
         self.scales = (1.0, context_scale) if context_scale > 1 else (1.0,)
         self.condition = condition
+        self.adaptive = adaptive
         self.views = (1 if training else len(EVAL_OFFSETS)) * len(self.scales)
 
     def __len__(self):
@@ -236,18 +276,24 @@ class ImagePatches(Dataset):
         elif self.condition in CHECK_STRENGTHS:
             image = degrade_patch(image, self.condition, strength=CHECK_STRENGTHS[self.condition])
 
-        pixels = torch.stack([
-            to_pixels(crop_at(image, self.patch_size, x, y, scale))
-            for x, y in offsets for scale in self.scales
-        ])
+        if self.adaptive:
+            pixels = adaptive_crops(image, self.patch_size, offsets, self.scales)
+        else:
+            pixels = torch.stack([
+                to_pixels(crop_at(image, self.patch_size, x, y, scale))
+                for x, y in offsets for scale in self.scales
+            ])
         if sample.label is None:
             return pixels, sample.image_id
         group = f"paired_{self.condition}" if self.condition else sample.degradation
+        if self.adaptive and not self.training:
+            return pixels, sample.label, group, (min(image.size), image.width == image.height)
         return pixels, sample.label, group
 
 
-def make_loader(dataset, batch_size, workers, device, *, shuffle=False, seed=42):
+def make_loader(dataset, batch_size, workers, device, *, shuffle=False, seed=42, adaptive=False):
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle,
                       num_workers=workers, pin_memory=device.type == "cuda",
+                      collate_fn=collate_adaptive if adaptive else None,
                       persistent_workers=workers > 0,
                       generator=torch.Generator().manual_seed(seed))
