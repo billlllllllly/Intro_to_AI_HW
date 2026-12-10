@@ -1,203 +1,266 @@
-"""Train the HW4 CNN versions on the same stratified split."""
+"""V5 training: test-domain cache, test-rate degradations, from-scratch CNN.
+
+Typical use (Colab GPU):
+    python train.py --data-dir /content/data --cache-dir /content/cache --run-dir runs/v5
+
+Validation uses the 4,000 training PNGs that are already in the exact test format
+(224x224, 1,200 of them degraded). With --holdout-gen adm (or sd) one generator's
+fakes are removed from training and scored separately, as a proxy for the two
+unseen generators in the test set.
+"""
+
+from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import json
 import math
 import random
+import time
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import numpy as np
 import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
-from src.cnn import FEATURES, batch_scores, build_model
-from src.experiments import STUDIES, save_comparison, selection_key
-from src.image_data import (
-    DEGRADATIONS, SEVERITIES, Augmentation, ImagePatches, make_loader, read_samples, split_training,
-)
-from src.validation import DETAIL_METRICS, METRICS, validate, validation_loader
-
-
-PROJECT = Path(__file__).resolve().parent
-# Approximate image budget (train + validation), then epochs.
-PRESETS = {"smoke": (32, 1), "quick": (2048, 2), "full": (None, 12)}
+from cache import build_cache, load_meta
+from common import (DEGRADATIONS, TEST_MIX, AugConfig, CacheEvalSet, CacheTrainSet, build_model,
+                    predict_logits)
 
 
-def train_epoch(model, loader, optimizer, scaler, device):
-    model.train()
-    loss_sum = torch.zeros((), device=device)
-    correct = torch.zeros((), dtype=torch.long, device=device)
-    for step, (pixels, labels, _) in enumerate(loader, 1):
-        labels = labels.to(device, non_blocking=True)
-        optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
-            logits, loss = batch_scores(model, pixels, device, labels)
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scaler.update()
-        loss_sum += loss.detach() * len(labels)
-        correct += ((logits.detach() >= 0) == labels).sum()
-        if step % 200 == 0:
-            print(f"  training batch {step}/{len(loader)}", flush=True)
-    total = len(loader.dataset)
-    return loss_sum.item() / total, correct.item() / total
+def parse():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data-dir", type=Path, required=True)
+    p.add_argument("--cache-dir", type=Path, required=True)
+    p.add_argument("--run-dir", type=Path, default=Path("runs/v5"))
+    p.add_argument("--epochs", type=int, default=24)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--lr", type=float, default=2e-3)
+    p.add_argument("--weight-decay", type=float, default=0.05)
+    p.add_argument("--width", type=int, default=32)
+    p.add_argument("--no-highpass", action="store_true")
+    p.add_argument("--no-ws", action="store_true", help="plain convs (V5.0); unstable under fp16 AMP")
+    p.add_argument("--dropout", type=float, default=0.3)
+    p.add_argument("--crop", type=int, default=192, help="training crop (eval always uses the full 224)")
+    p.add_argument("--degrade-prob", type=float, default=0.5)
+    p.add_argument("--light-jpeg-prob", type=float, default=0.3)
+    p.add_argument("--label-smoothing", type=float, default=0.05)
+    p.add_argument("--ema", type=float, default=0.999)
+    p.add_argument("--holdout-gen", choices=["adm", "sd"], default=None)
+    p.add_argument("--train-on-png", action="store_true",
+                   help="also train on the 4,000 test-format PNGs (final fit; PNG validation is then optimistic)")
+    p.add_argument("--subset", type=float, default=1.0, help="fraction of training images per epoch (quick runs)")
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--threads", type=int, default=0)
+    return p.parse_args()
 
 
-def save_checkpoint(path, state):
-    # Keep the last complete checkpoint usable if the runtime stops during a write.
-    with NamedTemporaryFile(dir=path.parent, delete=False) as file:
-        temp = Path(file.name)
-    try:
-        torch.save(state, temp)
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
+class EMA:
+    def __init__(self, model, decay):
+        self.decay = decay
+        self.steps = 0
+        self.model = copy.deepcopy(model).eval()
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model):
+        self.steps += 1
+        d = min(self.decay, (1 + self.steps) / (10 + self.steps))
+        for e, m in zip(self.model.state_dict().values(), model.state_dict().values()):
+            if e.dtype.is_floating_point:
+                e.mul_(d).add_(m.detach(), alpha=1 - d)
+            else:
+                e.copy_(m)
 
 
-def train(args, train_samples, valid_samples, run_dir):
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_macro = args.model != "v1"
-    adaptive = args.model == "v3"
-    print(f"{args.mode} | {args.model} | {device} | {len(train_samples):,} train / "
-          f"{len(valid_samples):,} validation", flush=True)
-    augmentation = None
-    if args.model != "v1":
-        augmentation = Augmentation(rotations=args.rotations, grayscale_prob=args.grayscale_prob,
-                                    combined_prob=args.combined_prob, severity=args.severity)
-    train_data = ImagePatches(train_samples, args.patch_size, training=True,
-                              context_scale=args.context_scale, augmentation=augmentation,
-                              degradation_prob=args.degradation_prob, adaptive=adaptive)
-    train_loader = make_loader(train_data, args.batch_size, args.workers, device,
-                               shuffle=True, seed=args.seed, adaptive=adaptive)
-    valid_loader = validation_loader(valid_samples, args.patch_size, args.context_scale,
-                                     args.paired_per_class, args.batch_size * train_data.views,
-                                     args.workers, device, adaptive=adaptive)
-    model = build_model(args.model, args.features, args.rgb_drop).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.001)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs,
-                                                            eta_min=args.lr * 0.05)
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-
-    models = run_dir / "saved_models"
-    models.mkdir(parents=True, exist_ok=True)
-    settings = {k: v for k, v in vars(args).items() if k not in ("run_dir", "data_dir")}
-    (run_dir / "config.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-    fields = ["epoch", "lr", "train_loss", "train_acc", *METRICS]
-    if adaptive:
-        fields.extend(DETAIL_METRICS)
-    best, best_overall = None, None
-    with (run_dir / "history.csv").open("w", encoding="utf-8", newline="") as history:
-        log = csv.DictWriter(history, fieldnames=fields)
-        log.writeheader()
-        for epoch in range(1, args.epochs + 1):
-            lr = optimizer.param_groups[0]["lr"]
-            loss, acc = train_epoch(model, train_loader, optimizer, scaler, device)
-            if not math.isfinite(loss):
-                raise FloatingPointError(f"Non-finite training loss at epoch {epoch}")
-            metrics = validate(model, valid_loader, device)
-            scheduler.step()
-            log.writerow({"epoch": epoch, "lr": lr, "train_loss": loss, "train_acc": acc, **metrics})
-            history.flush()
-            groups = "  ".join(f"{k} {metrics[key]:.1%}" for k in DEGRADATIONS
-                               if (key := f"val_{k}_acc") in metrics)
-            print(f"Epoch {epoch}/{args.epochs}  loss {loss:.4f}  train {acc:.1%}  "
-                  f"val {metrics['val_acc']:.2%}  macro {metrics['val_macro_acc']:.2%}  |  "
-                  f"{groups}", flush=True)
-
-            row = {"epoch": epoch, **metrics}
-            state = {**settings, "model_state": model.state_dict(), "epoch": epoch,
-                     "val_accuracy": metrics["val_acc"], "val_macro_acc": metrics["val_macro_acc"]}
-            if best is None or selection_key(row, use_macro) > selection_key(best, use_macro):
-                save_checkpoint(models / "best_model.pth", state)
-                best = row
-            if use_macro and (best_overall is None or selection_key(row, False) > selection_key(best_overall, False)):
-                save_checkpoint(models / "best_overall.pth", state)
-                best_overall = row
-    print(f"Selected epoch {best['epoch']} in {models / 'best_model.pth'}", flush=True)
-    return best
+def auc(scores, labels):
+    order = np.argsort(scores)
+    ranks = np.empty(len(scores))
+    ranks[order] = np.arange(1, len(scores) + 1)
+    pos = labels == 1
+    n1, n0 = pos.sum(), (~pos).sum()
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    return float((ranks[pos].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=Path, default=PROJECT)
-    parser.add_argument("--run-dir", type=Path, help="Output directory for one run or study")
-    parser.add_argument("--mode", choices=PRESETS, default="quick",
-                        help="Only smoke accepts a partial local training set")
-    parser.add_argument("--model", choices=("v1", "v2", "v3"), default="v2")
-    parser.add_argument("--study", choices=STUDIES, default="single",
-                        help="Run one model or compare settings in separate trial folders")
-    parser.add_argument("--epochs", type=int)
-    parser.add_argument("--batch-size", type=int, help="Images per batch (V2/V3: 32, V1: 64)")
-    parser.add_argument("--patch-size", type=int, default=160)
-    parser.add_argument("--workers", type=int, help="Data loader workers (smoke: 0, otherwise: 2)")
-    parser.add_argument("--lr", type=float, default=0.0007)
-    parser.add_argument("--degradation-prob", type=float, default=0.45,
-                        help="Chance to degrade a clean training image")
-    parser.add_argument("--val-fraction", type=float, default=0.15)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--paired-per-class", type=int, help="Clean validation images per label for fixed checks")
-    v2 = parser.add_argument_group("V2 and V3 training")
-    v2.add_argument("--features", nargs="+", choices=FEATURES, default=FEATURES)
-    v2.add_argument("--context-scale", type=float, default=1.5, help="1 disables the wider crop")
-    v2.add_argument("--rotations", action=argparse.BooleanOptionalAction, default=True)
-    v2.add_argument("--grayscale-prob", type=float, default=0.2)
-    v2.add_argument("--rgb-drop", type=float, default=0.15)
-    v2.add_argument("--severity", choices=SEVERITIES, default="standard")
-    v2.add_argument("--combined-prob", type=float, default=0.2,
-                    help="Fraction of synthetic degradations applying low resolution then JPEG")
-    args = parser.parse_args()
-    if args.model == "v1":
-        if args.study != "single":
-            parser.error("Use --model v2 for comparisons.")
-        args.context_scale, args.rotations, args.features = 1.0, False, FEATURES[:3]
-        args.grayscale_prob = args.rgb_drop = args.combined_prob = 0.0
-        args.severity = "standard"
-    if args.epochs is None:
-        args.epochs = PRESETS[args.mode][1]
-    if args.batch_size is None:
-        args.batch_size = 64 if args.model == "v1" else 32
-    if args.workers is None:
-        args.workers = 0 if args.mode == "smoke" else 2
-    if args.paired_per_class is None:
-        args.paired_per_class = {"smoke": 2, "quick": 32, "full": 128}[args.mode]
-    if min(args.epochs, args.batch_size) < 1 or args.patch_size < 32 or args.workers < 0 or args.lr <= 0:
-        parser.error("Use positive epochs, batch size and learning rate, patch size >= 32 and workers >= 0.")
-    if args.paired_per_class < 0 or not math.isfinite(args.context_scale) or args.context_scale < 1:
-        parser.error("Use --paired-per-class >= 0 and --context-scale >= 1.")
-    if not 0 < args.val_fraction < 1 or not 0 <= args.rgb_drop < 1:
-        parser.error("Use --val-fraction in (0, 1) and --rgb-drop in [0, 1).")
-    if not all(0 <= p <= 1 for p in (args.degradation_prob, args.combined_prob, args.grayscale_prob)):
-        parser.error("Augmentation probabilities must be between 0 and 1.")
-    if len(set(args.features)) != len(args.features):
-        parser.error("Select each feature once.")
-    return args
+@torch.no_grad()
+def evaluate(model, loader, device, amp):
+    model.eval()
+    logits, labels, kinds = [], [], []
+    for x, y, k in loader:
+        x = x.to(device, non_blocking=True).contiguous(memory_format=torch.channels_last)
+        with torch.autocast(device.type, enabled=amp):
+            out = predict_logits(model, x)
+        logits.append(out.float().cpu())
+        labels.append(y)
+        kinds.append(k)
+    s = torch.cat(logits).numpy()
+    y = torch.cat(labels).numpy().astype(int)
+    k = torch.cat(kinds).numpy()
+    pred = (s >= 0).astype(int)
+    res = {"acc": float((pred == y).mean()), "auc": auc(s, y),
+           "acc_real": float((pred[y == 0] == 0).mean()) if (y == 0).any() else float("nan"),
+           "acc_fake": float((pred[y == 1] == 1).mean()) if (y == 1).any() else float("nan")}
+    mix = 0.0
+    for i, name in enumerate(DEGRADATIONS):
+        m = k == i
+        res[f"acc_{name}"] = float((pred[m] == y[m]).mean()) if m.any() else float("nan")
+        mix += TEST_MIX[name] * (res[f"acc_{name}"] if m.any() else res["acc"])
+    res["acc_mix"] = mix
+    return res, s, y
 
 
 def main():
-    args = parse_args()
-    samples = read_samples(args.data_dir, "train", allow_missing=args.mode == "smoke")
-    train_samples, valid = split_training(samples, args.val_fraction, args.seed, PRESETS[args.mode][0])
-    if args.mode == "smoke":
-        print("Partial-data check. Use full mode to measure performance.", flush=True)
-    default_dir = PROJECT / "runs" / (args.model if args.model != "v1" else "") / args.mode
-    if args.study != "single":
-        default_dir = default_dir / "studies" / args.study
-    run_dir = args.run_dir or default_dir
-    results = []
-    for name, changes in STUDIES[args.study].items():
-        trial = argparse.Namespace(**{**vars(args), **changes})
-        if args.study != "single":
-            print(f"Trial {name}  {changes}", flush=True)
-        best = train(trial, train_samples, valid, run_dir / name)
-        results.append({"trial": name, **best})
-        save_comparison(run_dir, results)
-    if args.study != "single":
-        print(f"Best macro accuracy in trial {max(results, key=selection_key)['trial']}. "
-              f"See {run_dir / 'comparison.csv'}.")
+    a = parse()
+    random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
+    if a.threads:
+        torch.set_num_threads(a.threads)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp = device.type == "cuda"
+    torch.backends.cudnn.benchmark = True
+
+    build_cache(a.data_dir, a.cache_dir)
+    meta = load_meta(a.cache_dir)
+    cache_path = a.cache_dir / "train_240.npy"
+    n = len(meta["id"])
+    labels, native = meta["label"], meta["native"]
+    degraded = meta["degradation"] != "clean"
+    is_png = meta["ext"] == ".png"
+
+    rng = np.random.default_rng(a.seed)
+    train_mask = ~is_png if not a.train_on_png else np.ones(n, bool)
+    holdout_idx = None
+    if a.holdout_gen:
+        gen_fakes = np.where(meta["gen"] == a.holdout_gen)[0]
+        reals = np.where((labels == 0) & ~is_png)[0]
+        held_reals = rng.choice(reals, 1500, replace=False)
+        held_fakes = rng.choice(gen_fakes, 1500, replace=False)
+        train_mask[gen_fakes] = False
+        train_mask[held_reals] = False
+        holdout_idx = np.concatenate([held_reals, held_fakes])
+    train_idx = np.where(train_mask)[0]
+    print(f"Device {device}. Train images {len(train_idx):,} "
+          f"(real {int((labels[train_idx] == 0).sum()):,}, fake {int((labels[train_idx] == 1).sum()):,}). "
+          f"PNG validation {int(is_png.sum()):,}.", flush=True)
+
+    # Balance classes (holdout runs drop half the fakes) with a weighted sampler.
+    y_tr = labels[train_idx]
+    w = np.where(y_tr == 1, 0.5 / (y_tr == 1).mean(), 0.5 / (y_tr == 0).mean())
+    per_epoch = int(len(train_idx) * a.subset)
+
+    cfg = AugConfig(degrade_prob=a.degrade_prob, light_jpeg_prob=a.light_jpeg_prob)
+    train_set = CacheTrainSet(cache_path, n, train_idx, labels, native, degraded, a.crop, cfg, a.seed)
+    loader_kw = dict(num_workers=a.workers, pin_memory=device.type == "cuda",
+                     persistent_workers=a.workers > 0)
+    val_loader = DataLoader(CacheEvalSet(cache_path, np.where(is_png)[0], labels, native,
+                                         degradation=meta["degradation"]),
+                            batch_size=128, **loader_kw)
+    hold_loader = None
+    if holdout_idx is not None:
+        hold_loader = DataLoader(CacheEvalSet(cache_path, holdout_idx, labels, native, synth_degrade=True),
+                                 batch_size=128, **loader_kw)
+
+    model = build_model(vars(a) | {"highpass": not a.no_highpass, "ws": not a.no_ws}).to(device).to(memory_format=torch.channels_last)
+    print(f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M", flush=True)
+    ema = EMA(model, a.ema)
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        (no_decay if p.ndim <= 1 else decay).append(p)
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.weight_decay},
+                             {"params": no_decay, "weight_decay": 0.0}], lr=a.lr)
+    steps_per_epoch = math.ceil(per_epoch / a.batch_size)
+    total = steps_per_epoch * a.epochs
+    warm = min(steps_per_epoch, total // 10)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total - warm))))
+    scaler = torch.amp.GradScaler(enabled=amp)
+
+    a.run_dir.mkdir(parents=True, exist_ok=True)
+    (a.run_dir / "saved_models").mkdir(exist_ok=True)
+    config = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}
+    config["highpass"] = not a.no_highpass
+    config["ws"] = not a.no_ws
+    bn_buffers = [b for m in model.modules() if isinstance(m, torch.nn.BatchNorm2d)
+                  for b in (m.running_mean, m.running_var)]
+    (a.run_dir / "config.json").write_text(json.dumps(config, indent=2))
+    history, best = [], -1.0
+
+    for epoch in range(1, a.epochs + 1):
+        train_set.epoch = epoch
+        g = torch.Generator().manual_seed(a.seed * 100 + epoch)
+        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double), per_epoch,
+                                                         replacement=False, generator=g) \
+            if a.holdout_gen else torch.utils.data.RandomSampler(train_set, num_samples=per_epoch, generator=g)
+        loader = DataLoader(train_set, batch_size=a.batch_size, sampler=sampler, drop_last=True,
+                            num_workers=a.workers, pin_memory=device.type == "cuda")
+        model.train()
+        t0, run_loss, seen, skipped = time.time(), 0.0, 0, 0
+        for step, (x, y) in enumerate(loader, 1):
+            x = x.to(device, non_blocking=True).contiguous(memory_format=torch.channels_last)
+            y = y.to(device, non_blocking=True)
+            target = y * (1 - a.label_smoothing) + 0.5 * a.label_smoothing
+            saved_bn = [b.clone() for b in bn_buffers]
+            with torch.autocast(device.type, enabled=amp):
+                loss = F.binary_cross_entropy_with_logits(model(x).float(), target)
+            if not torch.isfinite(loss):
+                # Never let one overflowing batch poison the BatchNorm running statistics.
+                for b, old in zip(bn_buffers, saved_bn):
+                    b.copy_(old)
+                skipped += 1
+                if skipped > 20:
+                    raise FloatingPointError("More than 20 non-finite batches in one epoch; lower --lr.")
+                continue
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            scaler.step(opt)
+            scaler.update()
+            sched.step()
+            ema.update(model)
+            run_loss += loss.item() * len(y)
+            seen += len(y)
+            if step % 100 == 0:
+                print(f"  epoch {epoch} step {step}/{len(loader)} loss {run_loss / seen:.4f} "
+                      f"{seen / (time.time() - t0):.0f} img/s", flush=True)
+        row = {"epoch": epoch, "train_loss": run_loss / max(1, seen), "time_s": time.time() - t0,
+               "skipped_batches": skipped}
+        if not all(torch.isfinite(t).all() for t in ema.model.state_dict().values() if t.is_floating_point()):
+            raise FloatingPointError(f"Non-finite EMA weights after epoch {epoch}.")
+        val, val_scores, val_y = evaluate(ema.model, val_loader, device, amp)
+        row |= {f"val_{k}": v for k, v in val.items()}
+        if hold_loader is not None:
+            hold, _, _ = evaluate(ema.model, hold_loader, device, amp)
+            row |= {f"hold_{k}": v for k, v in hold.items()}
+        history.append(row)
+        msg = (f"Epoch {epoch}: loss {row['train_loss']:.4f} | PNG val acc {val['acc']:.4f} "
+               f"mix {val['acc_mix']:.4f} auc {val['auc']:.4f} real {val['acc_real']:.3f} fake {val['acc_fake']:.3f} | "
+               + " ".join(f"{d} {val[f'acc_{d}']:.3f}" for d in DEGRADATIONS))
+        if hold_loader is not None:
+            msg += (f" | holdout-{a.holdout_gen} acc {hold['acc']:.4f} auc {hold['auc']:.4f} "
+                    f"real {hold['acc_real']:.3f} fake {hold['acc_fake']:.3f}")
+        print(msg + f" | {row['time_s']:.0f}s", flush=True)
+        with (a.run_dir / "history.csv").open("w", newline="") as f:
+            wr = csv.DictWriter(f, fieldnames=list(history[-1].keys()))
+            wr.writeheader()
+            wr.writerows(history)
+        state = {"config": config, "epoch": epoch, "model_state": ema.model.state_dict(), "val": val,
+                 # Real-image validation logits let inference pick a threshold by target real accuracy.
+                 "val_real_logits": val_scores[val_y == 0].astype(np.float32)}
+        torch.save(state, a.run_dir / "saved_models" / "last_model.pth")
+        score = val["acc_mix"]
+        if a.train_on_png:  # validation images are in training; keep the final (cosine-annealed) epoch
+            score = epoch
+        if score > best:
+            best = score
+            torch.save(state, a.run_dir / "saved_models" / "best_model.pth")
+            print(f"  saved best_model.pth (epoch {epoch}, PNG val mix acc {val['acc_mix']:.4f})", flush=True)
+    print(f"Done. Best PNG validation mix accuracy {best:.4f}. Outputs in {a.run_dir}")
 
 
 if __name__ == "__main__":

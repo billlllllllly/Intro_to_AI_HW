@@ -1,87 +1,75 @@
-"""Create a Kaggle id,label CSV using the best validation checkpoint."""
+"""Write submission_labels.csv (id,label) for the 10,000 test images with a V5 checkpoint.
+
+    python inference.py --data-dir /content/data --checkpoint runs/v5/saved_models/best_model.pth \
+        --output runs/v5/submission_labels.csv
+
+Several checkpoints can be passed to average their logits (an ensemble).
+"""
+
+from __future__ import annotations
 
 import argparse
 import csv
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
+import numpy as np
 import torch
+from torch.utils.data import DataLoader
 
-from src.cnn import FEATURES, batch_scores, build_model
-from src.image_data import ImagePatches, make_loader, read_samples
-
-
-PROJECT = Path(__file__).resolve().parent
+from common import FileSet, build_model, predict_logits, read_samples
 
 
-@torch.inference_mode()
-def predict(data_dir, checkpoint, output, batch_size=None, workers=2):
-    template = data_dir / "submission_labels.csv"
-    if output.resolve() == template.resolve():
-        raise ValueError("Choose a separate output path so the input submission template is preserved.")
-    samples = read_samples(data_dir, "submission")  # Keeps and validates every template ID.
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    # Checkpoints from the original notebook predate the model and view settings.
-    version = saved.get("model", "v1")
-    model = build_model(version, saved.get("features", FEATURES), saved.get("rgb_drop", 0.0))
-    model.load_state_dict(saved["model_state"])
-    model.to(device).eval()
-    adaptive = version == "v3"
-    dataset = ImagePatches(samples, saved["patch_size"], context_scale=saved.get("context_scale", 1.0),
-                           adaptive=adaptive)
-    if batch_size is None:
-        batch_size = max(1, 60 // dataset.views)
-    loader = make_loader(dataset, batch_size, workers, device, adaptive=adaptive)
-
-    print(f"Predicting {len(samples):,} images on {device} with {version}, epoch {saved['epoch']}, "
-          f"up to {dataset.views} crops per image.", flush=True)
-    predictions = []
-    for step, (crops, ids) in enumerate(loader, 1):
-        with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
-            logits, _ = batch_scores(model, crops, device)
-        logits = logits.cpu()
-        if not torch.isfinite(logits).all():
-            raise ValueError("Non-finite model score while generating predictions.")
-        labels = (logits >= 0).long().tolist()
-        predictions.extend(zip(ids, labels))
-        if step % 200 == 0:
-            print(f"  predicted {len(predictions):,}/{len(samples):,}", flush=True)
-    if [image_id for image_id, _ in predictions] != [s.image_id for s in samples]:
-        raise RuntimeError("Prediction IDs differ from the submission template.")
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    file = NamedTemporaryFile(dir=output.parent, mode="w", encoding="utf-8", newline="", delete=False)
-    temp = Path(file.name)
-    try:
-        with file:
-            writer = csv.writer(file)
-            writer.writerow(["id", "label"])
-            writer.writerows(predictions)
-        temp.replace(output)
-    finally:
-        temp.unlink(missing_ok=True)
-    print(f"Saved {len(predictions):,} predictions to {output}", flush=True)
-
-
+@torch.no_grad()
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=Path, default=PROJECT)
-    parser.add_argument("--checkpoint", type=Path, help="Default: the full V2 run, falling back to V1")
-    parser.add_argument("--output", type=Path, help="Default: submission_labels.csv in the selected run")
-    parser.add_argument("--batch-size", type=int, help="Images per batch. Defaults to about 60 crops.")
-    parser.add_argument("--workers", type=int, default=2)
-    args = parser.parse_args()
-    if (args.batch_size is not None and args.batch_size < 1) or args.workers < 0:
-        parser.error("Use batch size >= 1 and workers >= 0.")
-    if args.checkpoint is None:
-        v2 = PROJECT / "runs/v2/full/saved_models/best_model.pth"
-        v1 = PROJECT / "runs/full/saved_models/best_model.pth"
-        args.checkpoint = v1 if v1.is_file() and not v2.is_file() else v2
-    if args.output is None:
-        folder = args.checkpoint.parent
-        args.output = (folder.parent if folder.name == "saved_models" else folder) / "submission_labels.csv"
-    predict(args.data_dir, args.checkpoint, args.output, args.batch_size, args.workers)
+    p = argparse.ArgumentParser()
+    p.add_argument("--data-dir", type=Path, required=True)
+    p.add_argument("--checkpoint", type=Path, nargs="+", required=True)
+    p.add_argument("--output", type=Path, default=Path("submission_labels.csv"))
+    p.add_argument("--threshold", type=float, default=0.0, help="logit threshold; >= threshold -> AI (1)")
+    p.add_argument("--real-acc", type=float, default=None,
+                   help="instead of --threshold: lower the threshold until this share of the real "
+                        "validation PNGs stays correct (e.g. 0.92). Uses training data only.")
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--save-logits", action="store_true")
+    a = p.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    samples = read_samples(a.data_dir, "submission")
+    loader = DataLoader(FileSet(samples), batch_size=100, num_workers=a.workers)
+    total = np.zeros(len(samples), dtype=np.float64)
+    real_val = []
+    for ckpt in a.checkpoint:
+        saved = torch.load(ckpt, map_location="cpu", weights_only=False)
+        model = build_model(saved["config"])
+        model.load_state_dict(saved["model_state"])
+        model.to(device).eval().to(memory_format=torch.channels_last)
+        out = []
+        for x, _, _ in loader:
+            x = x.to(device).contiguous(memory_format=torch.channels_last)
+            with torch.autocast(device.type, enabled=device.type == "cuda"):
+                out.append(predict_logits(model, x).float().cpu())
+        total += torch.cat(out).numpy()
+        real_val.append(saved.get("val_real_logits"))
+        print(f"{ckpt}: epoch {saved['epoch']}, PNG val {saved['val'].get('acc_mix', float('nan')):.4f}", flush=True)
+    logits = total / len(a.checkpoint)
+    threshold = a.threshold
+    if a.real_acc is not None:
+        if any(r is None for r in real_val):
+            raise ValueError("--real-acc needs checkpoints saved by the current train.py (val_real_logits).")
+        # Ensemble real logits are not stored per image pair, so use the mean of per-model quantiles.
+        threshold = float(np.mean([np.quantile(r, a.real_acc) for r in real_val]))
+        print(f"Threshold {threshold:.3f} keeps {a.real_acc:.0%} of real validation PNGs correct")
+    labels = (logits >= threshold).astype(int)
+    if a.output.resolve() == (a.data_dir / "submission_labels.csv").resolve():
+        raise ValueError("Choose an output path different from the template.")
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    with a.output.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "label"])
+        w.writerows((s.image_id, int(l)) for s, l in zip(samples, labels))
+    if a.save_logits:
+        np.save(a.output.with_suffix(".logits.npy"), logits)
+    print(f"Wrote {a.output} | predicted AI share {labels.mean():.3f}")
 
 
 if __name__ == "__main__":
