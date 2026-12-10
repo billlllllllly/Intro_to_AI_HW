@@ -41,6 +41,7 @@ def parse():
     p.add_argument("--weight-decay", type=float, default=0.05)
     p.add_argument("--width", type=int, default=32)
     p.add_argument("--no-highpass", action="store_true")
+    p.add_argument("--no-ws", action="store_true", help="plain convs (V5.0); unstable under fp16 AMP")
     p.add_argument("--dropout", type=float, default=0.3)
     p.add_argument("--crop", type=int, default=192, help="training crop (eval always uses the full 224)")
     p.add_argument("--degrade-prob", type=float, default=0.5)
@@ -164,7 +165,7 @@ def main():
         hold_loader = DataLoader(CacheEvalSet(cache_path, holdout_idx, labels, native, synth_degrade=True),
                                  batch_size=128, **loader_kw)
 
-    model = build_model(vars(a) | {"highpass": not a.no_highpass}).to(device).to(memory_format=torch.channels_last)
+    model = build_model(vars(a) | {"highpass": not a.no_highpass, "ws": not a.no_ws}).to(device).to(memory_format=torch.channels_last)
     print(f"Parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M", flush=True)
     ema = EMA(model, a.ema)
     decay, no_decay = [], []
@@ -183,6 +184,9 @@ def main():
     (a.run_dir / "saved_models").mkdir(exist_ok=True)
     config = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}
     config["highpass"] = not a.no_highpass
+    config["ws"] = not a.no_ws
+    bn_buffers = [b for m in model.modules() if isinstance(m, torch.nn.BatchNorm2d)
+                  for b in (m.running_mean, m.running_var)]
     (a.run_dir / "config.json").write_text(json.dumps(config, indent=2))
     history, best = [], -1.0
 
@@ -195,13 +199,22 @@ def main():
         loader = DataLoader(train_set, batch_size=a.batch_size, sampler=sampler, drop_last=True,
                             num_workers=a.workers, pin_memory=device.type == "cuda")
         model.train()
-        t0, run_loss, seen = time.time(), 0.0, 0
+        t0, run_loss, seen, skipped = time.time(), 0.0, 0, 0
         for step, (x, y) in enumerate(loader, 1):
             x = x.to(device, non_blocking=True).contiguous(memory_format=torch.channels_last)
             y = y.to(device, non_blocking=True)
             target = y * (1 - a.label_smoothing) + 0.5 * a.label_smoothing
+            saved_bn = [b.clone() for b in bn_buffers]
             with torch.autocast(device.type, enabled=amp):
                 loss = F.binary_cross_entropy_with_logits(model(x).float(), target)
+            if not torch.isfinite(loss):
+                # Never let one overflowing batch poison the BatchNorm running statistics.
+                for b, old in zip(bn_buffers, saved_bn):
+                    b.copy_(old)
+                skipped += 1
+                if skipped > 20:
+                    raise FloatingPointError("More than 20 non-finite batches in one epoch; lower --lr.")
+                continue
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -215,8 +228,11 @@ def main():
             if step % 100 == 0:
                 print(f"  epoch {epoch} step {step}/{len(loader)} loss {run_loss / seen:.4f} "
                       f"{seen / (time.time() - t0):.0f} img/s", flush=True)
-        row = {"epoch": epoch, "train_loss": run_loss / max(1, seen), "time_s": time.time() - t0}
-        val, _, _ = evaluate(ema.model, val_loader, device, amp)
+        row = {"epoch": epoch, "train_loss": run_loss / max(1, seen), "time_s": time.time() - t0,
+               "skipped_batches": skipped}
+        if not all(torch.isfinite(t).all() for t in ema.model.state_dict().values() if t.is_floating_point()):
+            raise FloatingPointError(f"Non-finite EMA weights after epoch {epoch}.")
+        val, val_scores, val_y = evaluate(ema.model, val_loader, device, amp)
         row |= {f"val_{k}": v for k, v in val.items()}
         if hold_loader is not None:
             hold, _, _ = evaluate(ema.model, hold_loader, device, amp)
@@ -233,13 +249,17 @@ def main():
             wr = csv.DictWriter(f, fieldnames=list(history[-1].keys()))
             wr.writeheader()
             wr.writerows(history)
-        state = {"config": config, "epoch": epoch, "model_state": ema.model.state_dict(), "val": val}
+        state = {"config": config, "epoch": epoch, "model_state": ema.model.state_dict(), "val": val,
+                 # Real-image validation logits let inference pick a threshold by target real accuracy.
+                 "val_real_logits": val_scores[val_y == 0].astype(np.float32)}
         torch.save(state, a.run_dir / "saved_models" / "last_model.pth")
         score = val["acc_mix"]
+        if a.train_on_png:  # validation images are in training; keep the final (cosine-annealed) epoch
+            score = epoch
         if score > best:
             best = score
             torch.save(state, a.run_dir / "saved_models" / "best_model.pth")
-            print(f"  saved best_model.pth (PNG val mix acc {score:.4f})", flush=True)
+            print(f"  saved best_model.pth (epoch {epoch}, PNG val mix acc {val['acc_mix']:.4f})", flush=True)
     print(f"Done. Best PNG validation mix accuracy {best:.4f}. Outputs in {a.run_dir}")
 
 

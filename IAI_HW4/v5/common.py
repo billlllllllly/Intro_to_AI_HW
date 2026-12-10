@@ -289,18 +289,37 @@ class HighPass(nn.Module):
         return F.conv2d(F.pad(x, (1, 1, 1, 1), mode="reflect"), self.kernel, groups=3) * 4.0
 
 
+class StdConv2d(nn.Conv2d):
+    """Weight-standardized convolution. Each filter is rescaled to zero mean and
+    unit L2 norm in fp32 before use, so outputs cannot grow with the weight norm.
+    V5.0 lacked this: conv outputs reached variance ~3e6, overflowed float16 under
+    mixed precision at epoch 12 and turned the BatchNorm running stats into NaN."""
+
+    def forward(self, x):
+        w = self.weight.float()
+        w = w - w.mean((1, 2, 3), keepdim=True)
+        w = w / (w.flatten(1).norm(dim=1).view(-1, 1, 1, 1) + 1e-5)
+        return F.conv2d(x, w.to(x.dtype) if not torch.is_autocast_enabled() else w, self.bias,
+                        self.stride, self.padding, self.dilation, self.groups)
+
+
+def _conv(ws: bool):
+    return StdConv2d if ws else nn.Conv2d
+
+
 class ResBlock(nn.Module):
-    def __init__(self, cin, cout, stride=1):
+    def __init__(self, cin, cout, stride=1, ws=False):
         super().__init__()
-        self.conv1 = nn.Conv2d(cin, cout, 3, stride, 1, bias=False)
+        Conv = _conv(ws)
+        self.conv1 = Conv(cin, cout, 3, stride, 1, bias=False)
         self.bn1 = nn.BatchNorm2d(cout)
-        self.conv2 = nn.Conv2d(cout, cout, 3, 1, 1, bias=False)
+        self.conv2 = Conv(cout, cout, 3, 1, 1, bias=False)
         self.bn2 = nn.BatchNorm2d(cout)
         self.short = None
         if stride != 1 or cin != cout:
             self.short = nn.Sequential(
                 nn.AvgPool2d(stride) if stride > 1 else nn.Identity(),
-                nn.Conv2d(cin, cout, 1, bias=False), nn.BatchNorm2d(cout))
+                Conv(cin, cout, 1, bias=False), nn.BatchNorm2d(cout))
 
     def forward(self, x):
         y = F.relu(self.bn1(self.conv1(x)), inplace=True)
@@ -312,19 +331,20 @@ class V5Net(nn.Module):
     """Full-resolution stem (no early stride, so high-frequency traces survive),
     four residual stages, and mean+std global pooling for a size-agnostic head."""
 
-    def __init__(self, width: int = 32, highpass: bool = True, dropout: float = 0.3):
+    def __init__(self, width: int = 32, highpass: bool = True, dropout: float = 0.3, ws: bool = True):
         super().__init__()
+        Conv = _conv(ws)
         self.highpass = HighPass() if highpass else None
         cin = 3 + (self.highpass.out_channels if highpass else 0)
         w = width
         self.stem = nn.Sequential(
-            nn.Conv2d(cin, w, 3, 1, 1, bias=False), nn.BatchNorm2d(w), nn.ReLU(inplace=True),
-            nn.Conv2d(w, w, 3, 1, 1, bias=False), nn.BatchNorm2d(w), nn.ReLU(inplace=True))
+            Conv(cin, w, 3, 1, 1, bias=False), nn.BatchNorm2d(w), nn.ReLU(inplace=True),
+            Conv(w, w, 3, 1, 1, bias=False), nn.BatchNorm2d(w), nn.ReLU(inplace=True))
         self.stages = nn.Sequential(
-            ResBlock(w, 2 * w, 2), ResBlock(2 * w, 2 * w),
-            ResBlock(2 * w, 4 * w, 2), ResBlock(4 * w, 4 * w),
-            ResBlock(4 * w, 8 * w, 2), ResBlock(8 * w, 8 * w),
-            ResBlock(8 * w, 8 * w, 2))
+            ResBlock(w, 2 * w, 2, ws), ResBlock(2 * w, 2 * w, 1, ws),
+            ResBlock(2 * w, 4 * w, 2, ws), ResBlock(4 * w, 4 * w, 1, ws),
+            ResBlock(4 * w, 8 * w, 2, ws), ResBlock(8 * w, 8 * w, 1, ws),
+            ResBlock(8 * w, 8 * w, 2, ws))
         self.drop = nn.Dropout(dropout)
         self.fc = nn.Linear(16 * w, 1)
         for m in self.modules():
@@ -341,14 +361,14 @@ class V5Net(nn.Module):
         parts = [(x - 0.5) / 0.25]
         if self.highpass is not None:
             parts.append(self.highpass(x) / 0.05)
-        h = self.stages(self.stem(torch.cat(parts, 1)))
+        h = self.stages(self.stem(torch.cat(parts, 1))).float()  # pool in fp32
         pooled = torch.cat([h.mean((2, 3)), h.flatten(2).std(2)], 1)
         return self.fc(self.drop(pooled)).squeeze(1)
 
 
 def build_model(cfg: dict) -> V5Net:
     return V5Net(width=cfg.get("width", 32), highpass=cfg.get("highpass", True),
-                 dropout=cfg.get("dropout", 0.3))
+                 dropout=cfg.get("dropout", 0.3), ws=cfg.get("ws", False))
 
 
 @torch.no_grad()

@@ -40,6 +40,17 @@ a Kaggle score below 70%.
 
 No pretrained weights. The test images are used for inference only.
 
+### V5.1 (after the first Kaggle score, 0.8206)
+
+* The V5.0 run diverged at epoch 12: conv outputs grew to variance ~3×10⁶, overflowed float16 under
+  mixed precision and turned the BatchNorm running statistics into NaN. The 0.8206 submission came from
+  epoch 11 of 24. V5.1 uses weight-standardized convolutions (activations stay bounded whatever the weight norm),
+  pools in fp32, and skips any non-finite batch while restoring the BatchNorm statistics.
+* `--train-on-png` adds the 4,000 test-format PNGs to training for a final fit and keeps the last epoch.
+* `inference.py --real-acc 0.92` lowers the decision threshold until 92% of the real validation PNGs remain
+  correct. It is chosen from training data only. The 0.8206 submission labeled 37% of test images as AI, so
+  missed fakes rather than false alarms dominate the errors.
+
 ## Reproduce
 
 ```bash
