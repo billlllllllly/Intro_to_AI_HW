@@ -1,135 +1,121 @@
-# HW4: AI-generated image detection
+# HW4: Real vs. AI-Generated Image Detection
 
-Open `src/iai_hw4.ipynb` in Google Colab and run the cells in order.
+A CNN trained from scratch (no pretrained weights) that labels each test image as real (0) or
+AI-generated (1). **Kaggle public score: 0.854.**
 
-## Train and compare V2
+## Files
 
-Set Colab to a GPU runtime. Section 5 defaults to `MODE = "full"` and `STUDY = "single"`.
-Choose `"quick"` for a shorter check. Section 6 writes predictions automatically after a full
-run. Set `RUNS_DIR` to a mounted Drive folder if you want results to persist between sessions.
+| File | Purpose |
+| --- | --- |
+| `train.py` | Training script (builds the cache, trains, saves `best_model.pth`) |
+| `inference.py` | Writes `submission_labels.csv` from a checkpoint |
+| `common.py` | Preprocessing, degradations, datasets and the network (`V5Net`) |
+| `cache.py` | Converts every training image to the test format once (`train_240.npy`) |
+| `saved_models/best_model.pth` | Final model (epoch 22 of 24) with its decision threshold |
+| `saved_models/history.csv`, `config.json` | Per-epoch log and settings of that training run |
+| `submission_labels.csv` | Final predictions (the 0.854 submission) |
+| `HW4_colab.ipynb` | Colab notebook: download data, (re)train, predict |
+| `download_data.py` | Downloads the competition data with `kagglehub` |
+| `requirements.txt` | Python packages |
 
-| Mode | Training data | Epochs |
-| --- | --- | ---: |
-| smoke | Small local subset, accepts missing files | 1 |
-| quick | About 2,050 images including validation, requires the complete training download | 2 |
-| full | 30,600 training and 5,400 validation images | 12 |
+## Key observation: the test set has a different format from most training images
 
-Use these commands from `IAI_HW4` for the same workflow outside the notebook.
+| | Test (10,000) | Training JPEGs (32,000) | Training PNGs (4,000) |
+| --- | --- | --- | --- |
+| Size | 224×224 | Real: ImageNet sizes (500×375 …); SD v1.4: 512×512; ADM: 256×256 | 224×224 |
+| Format | PNG | JPEG, quality ≈96 | PNG |
+| Degraded | ≈45% | 0% | 30% |
+
+The test images match the standard ImageNet evaluation transform: shorter side resized to 256 px
+(PIL bilinear), then a 224×224 center crop. Spectral comparison with the training PNGs confirms
+this (bilinear fits 3–8× better than bicubic, Lanczos or cropping alone). The degradations are:
+
+* low resolution: 2× bicubic downsampling, then 2× bicubic upsampling
+* blur: Gaussian, σ ≈ 1.0
+* JPEG: quality ≈ 60
+
+The degradation parameters were measured on the training PNGs, which carry degradation labels. The
+estimated test mix (clean 55%, low-res 19%, JPEG 14%, blur 12%) comes from image statistics of the
+unlabeled test images; it only sets the augmentation rate and the validation weights, and no test image is
+trained on.
+
+A model trained on the raw training JPEGs learns image size, resampling and JPEG cues (e.g. "512×512
+means Stable Diffusion"). The test images don't have those cues, so such models reached 95% validation
+accuracy but stayed below 70% on Kaggle.
+
+## Method
+
+1. **Test-format cache** (`cache.py`): every training image goes through the test transform once
+   (short side → 256, bilinear). The center 240×240 is stored so training can shift the 224 crop by ±8 px.
+2. **Test-rate degradations** (`common.py`): half of the training images get JPEG (q ≈ 62 ± 12),
+   blur (σ ≈ 1.0 ± 0.25) or low-res (mostly 2× bicubic) with the parameters above. 10% get a second
+   degradation. A light JPEG (q 85–98) on 30% of images of both classes hides the q ≈ 96 re-encoding of the
+   training JPEGs. Also random 192 crops, horizontal/vertical flips and 5% grayscale.
+3. **Validation on the 4,000 training PNGs**, which are already in test format. Accuracy is weighted by the
+   test degradation mix (`acc_mix`), and `best_model.pth` keeps the best epoch.
+4. **Training**: AdamW (lr 2e-3, weight decay 0.05), cosine schedule with warm-up, label smoothing 0.05,
+   batch 64, 24 epochs, exponential moving average (EMA 0.999) of the weights, mixed precision on GPU.
+5. **Prediction**: the full 224 image, averaged with its horizontal mirror.
+6. **Decision threshold**: the test set contains two generators that are not in the training data, and the
+   model scores many of their images as real. With threshold 0 it labeled only 37.6% of the test set as AI.
+   The threshold is lowered to −0.403, the logit that keeps 92% of the real validation PNGs correct. This
+   uses training data only and raised the Kaggle score from 0.835 to 0.854.
+
+## Network (`V5Net`, 4.02M parameters, trained from scratch)
+
+```
+input 224×224 RGB (training: random 192×192 crops)
+├─ RGB, normalized                                          3 channels
+└─ fixed high-pass filters (not learned), per color channel:
+   image minus its 3×3 Gaussian blur, and a Laplacian       6 channels
+        ↓ concatenated: 9 channels
+Stem: 3×3 conv → BN → ReLU → 3×3 conv → BN → ReLU            32 ch, 224×224 (no early downsampling)
+Residual blocks (3×3 conv-BN-ReLU-3×3 conv-BN + shortcut, ReLU):
+  1   32 →  64, stride 2   112×112
+  2   64 →  64
+  3   64 → 128, stride 2    56×56
+  4  128 → 128
+  5  128 → 256, stride 2    28×28
+  6  256 → 256
+  7  256 → 256, stride 2    14×14
+Global pooling: mean and standard deviation per channel      512 values
+Dropout 0.3 → Linear(512 → 1) → logit (≥ threshold → AI)
+```
+
+* Generator traces are tiny pixel-level patterns, so the high-pass inputs expose them directly and the stem
+  keeps full resolution.
+* Shortcuts that change size use 2×2 average pooling and a 1×1 conv. The last BatchNorm of each residual
+  branch starts at zero, so each block starts as an identity.
+* All convolutions are weight-standardized (each filter rescaled to zero mean and unit norm). Without this,
+  an earlier run's activations grew until they overflowed 16-bit floats at epoch 12 and training collapsed.
+
+## Results (PNG validation, best epoch 22)
+
+| Overall | Weighted by test mix | AUC | Real | Fake | Clean | JPEG | Blur | Low-res |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.938 | 0.918 | 0.986 | 0.953 | 0.923 | 0.978 | 0.888 | 0.818 | 0.830 |
+
+Kaggle: 0.8351 with threshold 0, **0.854** with threshold −0.403 (final).
+
+## Reproduce
 
 ```bash
-python -m pip install -r requirements.txt
-python train.py --mode smoke
-python train.py --mode full
-python inference.py --checkpoint runs/v2/full/saved_models/best_model.pth --output runs/v2/full/submission_labels.csv
+pip install -r requirements.txt
+python download_data.py                       # data into ./data (needs a Kaggle token)
+# predict with the submitted model (writes submission_labels.csv)
+python inference.py --data-dir data
+# retrain from scratch (GPU recommended; ~45 min on a Colab T4)
+python cache.py --data-dir data --cache-dir cache
+python train.py --data-dir data --cache-dir cache --run-dir runs/final --seed 42
+python inference.py --data-dir data --checkpoint runs/final/saved_models/best_model.pth
 ```
 
-The CNN trains from scratch with binary cross-entropy, AdamW and cosine learning rate decay.
-Each training image supplies a native 160-pixel crop and a wider 240-pixel crop resized
-to 160 pixels. Small inputs use the largest available square. Each crop has its own loss.
-For validation and inference the model averages the raw scores for the center and four
-corners at both scales. Zero or higher predicts AI-generated (1), otherwise real (0).
-Inference preserves the template ID order, and the labeled split uses only `train/`.
+On Colab, open `HW4_colab.ipynb` and Run all. GPU training is not bit-exact, so a retrained model will
+differ slightly from the submitted one.
 
-The three branches use RGB, luminance residuals (3×3 and 7×7 Gaussian smoothing and 2×2
-and 4×4 neighboring-pixel differences), and local frequencies (overlapping 8×8 DCT blocks).
-The frequency branch drops the mean brightness coefficient. The combined features pass
-through four residual blocks and a classifier using spatial means and standard deviations.
-Disable individual inputs with e.g. `--features gaussian npr dct` to leave out RGB.
+## Rules followed
 
-Training samples a random quarter turn and an optional horizontal mirror, covering vertical
-flips too. Grayscale conversion (20% of images) and dropping the entire RGB branch (15% of
-crops) encourage the use of texture. On 45% of clean images, training adds a degradation.
-One fifth of those cases get downsampling then JPEG. The others receive a single random
-JPEG, blur or low-resolution transform. Both scales share the same augmentation.
-Use `--batch-size 16` if GPU memory is limited. The default is 32 two-crop images.
-
-### Validation and model selection
-
-The seeded split (42) is stratified by label and degradation. Each run saves `config.json`,
-`history.csv` and two V2 checkpoints under `saved_models/`.
-
-- `best_model.pth` maximizes the mean of the clean, JPEG, blur and low-resolution accuracies.
-  Overall accuracy and then lower validation loss break ties.
-- `best_overall.pth` maximizes accuracy on the original validation set, breaking ties by loss.
-  In full mode 5,220 validation images are clean, with 60 in each degraded group.
-
-The `paired_*` columns compare the same clean validation images under controlled processing
-(clean, JPEG quality 60, blur radius 1, half-resolution, grayscale). Full mode uses 128
-images per class and quick mode uses 32. These checks are reported separately and excluded
-from model selection. The CSV provides no generator IDs, so these checks measure sensitivity
-to processing and color. They cannot isolate transfer to any specific unseen generator.
-
-### Controlled comparisons
-
-Choose a study in section 5 or use `python train.py --mode full --study probability`.
-The study settings override only the options under comparison. Each trial restarts from
-scratch with the same seed and split, so runtime increases with the number of trials.
-
-| Study | Trials |
-| --- | --- |
-| `probability` | Degradation probability 0.25, 0.45, 0.65 |
-| `severity` | Mild, standard and strong JPEG, blur and downsampling ranges |
-| `combined` | Single degradations vs. allowing combined low-resolution and JPEG |
-| `rotations` | Horizontal flips alone vs. flips plus random quarter turns |
-| `scales` | Native crop alone vs. native plus wider context |
-| `color` | Grayscale augmentation and RGB dropout switched off, on separately or together |
-| `features` | RGB, RGB+Gaussian, RGB+NPR, RGB+both, residuals+DCT, all branches. RGB dropout is disabled for these comparisons. |
-
-The default output is `runs/v2/<mode>/` for single runs and
-`runs/v2/<mode>/studies/<study>/<trial>/` for comparisons. The study's
-`comparison.csv` ranks completed trials by the selected validation score. The notebook
-uses the leading trial for inference. The prediction file is `submission_labels.csv`
-in the selected run folder or its `overall/` subfolder when using the overall checkpoint.
-Each new run in the same folder replaces that run's outputs. Use `--run-dir` for a separate run.
-
-To reproduce the original RGB and residual baseline, use `python train.py --model v1 --mode full`.
-V1 still uses its original `runs/full/` location. The inference script also reads original
-unversioned checkpoints when passed explicitly with `--checkpoint`.
-
-## Download the competition data
-
-1. Push this project to `https://github.com/billlllllllly/Intro_to_AI_HW`.
-   The notebook already uses this clone URL and `PROJECT_SUBDIR = "IAI_HW4"`.
-   The clone setup assumes a publicly readable repository.
-2. Sign in to the Kaggle account you want to use and join
-   [the competition](https://www.kaggle.com/competitions/hw-4-ai-generated-image-detection).
-   Accept its rules. If it is invitation-only, join through your course invitation first.
-3. In [Kaggle API settings](https://www.kaggle.com/settings/api), choose
-   **Generate New Token**. This is an API token, not a legacy `kaggle.json` file.
-4. In Colab, open **Secrets** (the key icon), create `KAGGLE_API_TOKEN`, paste
-   that token as its value, and turn on **Notebook access**. Kagglehub reads it
-   automatically. Your Google account and Kaggle account do not need to match.
-5. Run the install and download cells. `DATA_DIR` is the downloaded files' directory,
-   which defaults to the `IAI_HW4` project root. The downloader copies the contents
-   of Kaggle's `public/` folder directly here, so paths are `IAI_HW4/train/`,
-   `IAI_HW4/submission/`, and the label CSVs. Existing files are reused unless
-   `force_download=True`. Kagglehub keeps its normal cache outside the project.
-   Other archives are left as downloaded; inspect the file listing before loading images.
-
-If you prefer an interactive token prompt, run the download cell with
-`download_competition(login=True)`. Keep tokens out of source code and cell output.
-
-`UnauthenticatedError` means credentials are missing or not recognized. Check the
-secret's name, value, and notebook access; regenerate an invalid or expired token.
-A 403 response can mean your token's Kaggle account has not accepted the rules
-or has not been granted access. Section 3 pulls the latest code from GitHub into the
-Colab checkout. Reopen the notebook from GitHub to pick up changes to its cells.
-Colab's local storage is temporary, so a new runtime may need to download again.
-
-The downloader can also be imported locally:
-
-```python
-from src.download_data import download_competition
-
-data_dir = download_competition()
-```
-
-Or run `python -m src.download_data --login` from this folder after installing
-`src/requirements.txt`. Local authentication also supports the `KAGGLE_API_TOKEN`
-environment variable or credentials configured through kagglehub.
-
-The project `.gitignore` excludes downloaded data and common credential files.
-The notebook is saved with empty outputs. Before publishing an executed notebook,
-clear outputs if they contain private information.
-
-References: [Kagglehub authentication and downloads](https://github.com/Kaggle/kagglehub#authenticate).
+* No pretrained models or weights: every weight is learned from the provided training data.
+* The test images are used only for inference (plus the format statistics described above; no labels,
+  no training on them).
+* Training and validation use only the provided training data.

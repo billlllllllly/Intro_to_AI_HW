@@ -3,6 +3,9 @@
 Typical use (Colab GPU):
     python train.py --data-dir /content/data --cache-dir /content/cache --run-dir runs/v5
 
+The saved checkpoint also stores the decision threshold used by inference.py: the
+logit that keeps --real-acc (92%) of the real validation PNGs classified as real.
+
 Validation uses the 4,000 training PNGs that are already in the exact test format
 (224x224, 1,200 of them degraded). With --holdout-gen adm (or sd) one generator's
 fakes are removed from training and scored separately, as a proxy for the two
@@ -48,6 +51,8 @@ def parse():
     p.add_argument("--light-jpeg-prob", type=float, default=0.3)
     p.add_argument("--label-smoothing", type=float, default=0.05)
     p.add_argument("--ema", type=float, default=0.999)
+    p.add_argument("--real-acc", type=float, default=0.92,
+                   help="stored threshold keeps this share of real validation PNGs correct")
     p.add_argument("--holdout-gen", choices=["adm", "sd"], default=None)
     p.add_argument("--train-on-png", action="store_true",
                    help="also train on the 4,000 test-format PNGs (final fit; PNG validation is then optimistic)")
@@ -251,7 +256,11 @@ def main():
             wr.writerows(history)
         state = {"config": config, "epoch": epoch, "model_state": ema.model.state_dict(), "val": val,
                  # Real-image validation logits let inference pick a threshold by target real accuracy.
-                 "val_real_logits": val_scores[val_y == 0].astype(np.float32)}
+                 "val_real_logits": val_scores[val_y == 0].astype(np.float32),
+                 # With --train-on-png the validation PNGs are trained on, so their quantile is biased.
+                 "real_acc": None if a.train_on_png else a.real_acc,
+                 "threshold": 0.0 if a.train_on_png else
+                 float(np.quantile(val_scores[val_y == 0], a.real_acc))}
         torch.save(state, a.run_dir / "saved_models" / "last_model.pth")
         score = val["acc_mix"]
         if a.train_on_png:  # validation images are in training; keep the final (cosine-annealed) epoch

@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 
 COMPETITION = "hw-4-ai-generated-image-detection"
-DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "data"  # git-ignored
 
 
 def download_competition(
@@ -23,7 +23,7 @@ def download_competition(
     kagglehub automatically reads Colab Secrets, environment credentials,
     or credentials configured on your machine. Downloads are reused unless
     force_download=True. The optional public/ wrapper is removed when copying
-    data from the Kaggle cache to output_dir (the HW4 project root by default).
+    data from the Kaggle cache to output_dir (data/ next to this file by default).
     Existing files are reused unless force_download=True.
     Login and download happen only when called.
     """
@@ -54,7 +54,7 @@ def download_competition(
         return destination
 
     # Reject project-file collisions before copying any downloaded data.
-    protected = {"src", ".git", ".gitignore", "README.md", "requirements.txt"}
+    protected = {".git", ".gitignore", "README.md", "requirements.txt", "saved_models"}
     for entry in source.iterdir():
         if entry.name in protected and (destination / entry.name).exists():
             raise FileExistsError(f"Downloaded data conflicts with project file: {entry.name}")
