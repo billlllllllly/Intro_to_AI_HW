@@ -1,7 +1,7 @@
 {
-  "data_dir": "/content/ai-hw4-repo/IAI_HW4",
-  "cache_dir": "/content/v5_cache",
-  "run_dir": "/content/runs/v5_seed42",
+  "data_dir": "/content/hw4_data",
+  "cache_dir": "/content/hw4_cache",
+  "run_dir": "/content/runs/seed42",
   "epochs": 24,
   "batch_size": 64,
   "lr": 0.002,
@@ -15,6 +15,7 @@
   "light_jpeg_prob": 0.3,
   "label_smoothing": 0.05,
   "ema": 0.999,
+  "real_acc": 0.92,
   "holdout_gen": null,
   "train_on_png": false,
   "subset": 1.0,
