@@ -1,4 +1,0 @@
-python
-import getpass
-print "%s%s%s" % ("\033[1;33m", getpass.getuser(), "\033[0m")
-exit()
